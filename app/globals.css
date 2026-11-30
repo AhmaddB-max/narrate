@@ -1,0 +1,197 @@
+@import "tailwindcss";
+@import "tw-animate-css";
+
+/* Scan the whole app for classes (the Vite builds run from artifact/, so automatic detection would miss them). */
+@source "../components";
+@source "../lib";
+@source "../hooks";
+@source "../app";
+
+@custom-variant dark (&:is(.dark *));
+
+/*
+ * Narrate design tokens
+ * ─────────────────────
+ * Paper and fountain-pen ink: a near-white page, blue-black ink, a Prussian
+ * blue for actions, and a marigold highlighter wash for the spoken sentence —
+ * the one bold element in the interface. Night mode keeps the blue cast.
+ * Literata (designed for long-form screen reading) sets book text; Inter sets
+ * the interface.
+ */
+
+@theme inline {
+  --color-background: var(--background);
+  --color-foreground: var(--foreground);
+  --color-card: var(--card);
+  --color-card-foreground: var(--card-foreground);
+  --color-popover: var(--popover);
+  --color-popover-foreground: var(--popover-foreground);
+  --color-primary: var(--primary);
+  --color-primary-foreground: var(--primary-foreground);
+  --color-secondary: var(--secondary);
+  --color-secondary-foreground: var(--secondary-foreground);
+  --color-muted: var(--muted);
+  --color-muted-foreground: var(--muted-foreground);
+  --color-accent: var(--accent);
+  --color-accent-foreground: var(--accent-foreground);
+  --color-destructive: var(--destructive);
+  --color-border: var(--border);
+  --color-input: var(--input);
+  --color-ring: var(--ring);
+  --color-highlight: var(--highlight);
+  --color-highlight-strong: var(--highlight-strong);
+  --color-surface: var(--surface);
+
+  --font-sans: "Inter Variable", ui-sans-serif, system-ui, -apple-system, "Segoe UI", sans-serif;
+  --font-serif: "Literata Variable", "Iowan Old Style", Georgia, serif;
+
+  --radius-sm: 6px;
+  --radius-md: 8px;
+  --radius-lg: 12px;
+  --radius-xl: 16px;
+
+  --ease-out-quint: cubic-bezier(0.22, 1, 0.36, 1);
+}
+
+:root {
+  --background: #fafaf8;
+  --foreground: #1b2233;
+  --surface: #f3f4f6;
+  --card: #ffffff;
+  --card-foreground: #1b2233;
+  --popover: #ffffff;
+  --popover-foreground: #1b2233;
+  --primary: #24477a;
+  --primary-foreground: #f5f7fb;
+  --secondary: #eceff4;
+  --secondary-foreground: #1b2233;
+  --muted: #f0f1f4;
+  --muted-foreground: #5b6275;
+  --accent: #e9edf4;
+  --accent-foreground: #1b2233;
+  --destructive: #b3261e;
+  --border: #e2e4ea;
+  --input: #d6dae2;
+  --ring: #24477a;
+  --highlight: rgb(242 201 76 / 0.45);
+  --highlight-strong: #c99a16;
+  --word: rgb(36 71 122 / 0.14);
+  --shadow-float: 0 1px 2px rgb(27 34 51 / 0.06), 0 8px 28px -6px rgb(27 34 51 / 0.16);
+}
+
+.dark {
+  --background: #12151c;
+  --foreground: #e5e8ee;
+  --surface: #171b24;
+  --card: #181c25;
+  --card-foreground: #e5e8ee;
+  --popover: #1c212c;
+  --popover-foreground: #e5e8ee;
+  --primary: #9db8ea;
+  --primary-foreground: #0f1830;
+  --secondary: #232937;
+  --secondary-foreground: #e5e8ee;
+  --muted: #1e2330;
+  --muted-foreground: #9aa1b2;
+  --accent: #252b3a;
+  --accent-foreground: #e5e8ee;
+  --destructive: #f2867d;
+  --border: #2a3040;
+  --input: #343b4c;
+  --ring: #9db8ea;
+  --highlight: rgb(242 201 76 / 0.2);
+  --highlight-strong: #e9c75a;
+  --word: rgb(157 184 234 / 0.2);
+  --shadow-float: 0 1px 2px rgb(0 0 0 / 0.3), 0 10px 32px -8px rgb(0 0 0 / 0.6);
+}
+
+@layer base {
+  * {
+    @apply border-border outline-ring/50;
+  }
+  html {
+    -webkit-text-size-adjust: 100%;
+    text-rendering: optimizeLegibility;
+  }
+  body {
+    @apply bg-background text-foreground font-sans antialiased;
+    font-feature-settings: "cv11", "ss01";
+  }
+  ::selection {
+    background: color-mix(in oklab, var(--primary) 22%, transparent);
+  }
+  :focus-visible {
+    outline: 2px solid var(--ring);
+    outline-offset: 2px;
+  }
+}
+
+/* ── Reading surface ─────────────────────────────────────────────────────── */
+
+.reader-prose {
+  font-family: var(--reader-font, var(--font-serif));
+  font-size: var(--reader-size, 20px);
+  line-height: var(--reader-leading, 1.7);
+  font-optical-sizing: auto;
+  hanging-punctuation: first;
+  hyphens: auto;
+  text-wrap: pretty;
+}
+.reader-prose p + p {
+  text-indent: 1.4em;
+}
+.reader-prose h2 + p,
+.reader-prose h3 + p {
+  text-indent: 0;
+}
+
+.seg {
+  cursor: pointer;
+  border-radius: 3px;
+  padding: 0.06em 0;
+  background-image: linear-gradient(var(--highlight), var(--highlight));
+  background-repeat: no-repeat;
+  background-size: 0% 100%;
+  background-position: 0 0;
+  transition: background-size 0ms;
+}
+.seg:hover {
+  background-color: color-mix(in oklab, var(--foreground) 4%, transparent);
+}
+/* The one deliberate flourish: the highlighter is drawn across the sentence as it begins. */
+.seg[data-active="true"] {
+  background-size: 100% 100%;
+  transition: background-size 520ms var(--ease-out-quint);
+}
+.seg[data-bookmarked="true"] {
+  text-decoration: underline dotted color-mix(in oklab, var(--primary) 55%, transparent);
+  text-underline-offset: 0.3em;
+}
+::highlight(narrate-word) {
+  background-color: var(--word);
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .seg[data-active="true"] {
+    transition: none;
+  }
+  *,
+  *::before,
+  *::after {
+    animation-duration: 1ms !important;
+    transition-duration: 1ms !important;
+  }
+}
+
+/* Clothbound cover texture */
+.cloth {
+  background-image:
+    repeating-linear-gradient(0deg, rgb(255 255 255 / 0.035) 0 1px, transparent 1px 3px),
+    repeating-linear-gradient(90deg, rgb(0 0 0 / 0.05) 0 1px, transparent 1px 3px),
+    linear-gradient(90deg, rgb(0 0 0 / 0.28) 0%, rgb(0 0 0 / 0.08) 5%, rgb(255 255 255 / 0.06) 7%, transparent 12%);
+}
+
+.scrollbar-thin {
+  scrollbar-width: thin;
+  scrollbar-color: color-mix(in oklab, var(--foreground) 18%, transparent) transparent;
+}

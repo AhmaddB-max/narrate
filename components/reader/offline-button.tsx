@@ -1,0 +1,83 @@
+"use client";
+
+import { useEffect, useMemo } from "react";
+import { CircleCheckIcon, CloudDownloadIcon, SquareIcon } from "lucide-react";
+import { Button } from "@/components/ui/button";
+import { Popover, PopoverContent, PopoverTrigger } from "@/components/ui/popover";
+import { Progress } from "@/components/ui/progress";
+import { Tooltip } from "@/components/ui/tooltip";
+import { usePlayerStore } from "@/lib/store/player-store";
+import { useSettingsStore } from "@/lib/store/settings-store";
+import type { NarrationIndex } from "@/lib/text/narration";
+import { formatDuration, WORDS_PER_MINUTE } from "@/lib/text/narration";
+import { useKokoroStore } from "@/lib/tts/kokoro/engine";
+import { measureOffline, saveBookOffline, stopSavingOffline, useOfflineStore } from "@/lib/tts/kokoro/offline";
+import { DEFAULT_KOKORO_VOICE, KOKORO_VOICES } from "@/lib/tts/kokoro/voices";
+
+/** Generates and stores the whole book's narration so it plays with no connection. */
+export function OfflineButton({ bookId, index }: { bookId: string; index: NarrationIndex }) {
+  const provider = useSettingsStore((s) => s.provider);
+  const voice = useSettingsStore((s) => s.voices.kokoro) ?? DEFAULT_KOKORO_VOICE;
+  const job = useOfflineStore((s) => s.jobs[bookId]);
+  const speed = useKokoroStore((s) => s.speed);
+  const texts = useMemo(() => index.segments.map((s) => s.text), [index]);
+
+  useEffect(() => {
+    if (provider === "kokoro") void measureOffline(bookId, texts, voice);
+  }, [provider, bookId, texts, voice]);
+
+  if (provider !== "kokoro") return null;
+
+  const done = job?.voice === voice ? job.done : 0;
+  const total = job?.voice === voice ? job.total : texts.length;
+  const pct = total ? Math.round((done / total) * 100) : 0;
+  const complete = total > 0 && done >= total;
+  const running = job?.running && job.voice === voice;
+  const voiceName = KOKORO_VOICES.find((v) => v.id === voice)?.name ?? voice;
+  // Rough time left: remaining audio divided by how much faster than real time this device generates.
+  const remainingMinutes = speed ? ((1 - done / Math.max(1, total)) * index.totalWords) / WORDS_PER_MINUTE / speed : null;
+
+  return (
+    <Popover>
+      <Tooltip label={complete ? "Narration saved for offline" : running ? `Saving for offline: ${pct}%` : "Save narration for offline"}>
+        <PopoverTrigger asChild>
+          <Button variant="quiet" size={running ? "sm" : "icon"} aria-label="Offline narration" className={running ? "tabular-nums" : undefined}>
+            {complete ? <CircleCheckIcon className="text-primary" /> : <CloudDownloadIcon />}
+            {running && <span className="text-xs">{pct}%</span>}
+          </Button>
+        </PopoverTrigger>
+      </Tooltip>
+      <PopoverContent align="end" className="w-80">
+        <p className="text-sm font-medium">{complete ? "Ready to listen offline" : "Listen without a connection"}</p>
+        <p className="mt-1 text-xs leading-relaxed text-muted-foreground">
+          {complete
+            ? `Every sentence is stored on this device in ${voiceName}'s voice. It plays in airplane mode at any speed.`
+            : `Narrate generates every sentence in ${voiceName}'s voice and stores it on this device. Keep this page open; plugging in your phone helps.`}
+        </p>
+        <div className="mt-4 flex items-center gap-3">
+          <Progress value={pct} aria-label="Saved for offline" />
+          <span className="w-10 text-right text-xs text-muted-foreground tabular-nums">{pct}%</span>
+        </div>
+        {running && remainingMinutes !== null && (
+          <p className="mt-2 text-xs text-muted-foreground">About {formatDuration(remainingMinutes)} to go on this device.</p>
+        )}
+        {job?.error && <p className="mt-2 text-xs text-destructive">{job.error}</p>}
+        {!complete && (
+          <div className="mt-4">
+            {running ? (
+              <Button variant="outline" size="sm" onClick={() => stopSavingOffline(bookId)}>
+                <SquareIcon className="size-3 fill-current" />
+                Pause saving
+              </Button>
+            ) : (
+              <Button size="sm" onClick={() => void saveBookOffline(bookId, texts, voice, usePlayerStore.getState().index)}>
+                <CloudDownloadIcon />
+                {done > 0 ? "Continue saving" : "Save whole book"}
+              </Button>
+            )}
+          </div>
+        )}
+      </PopoverContent>
+    </Popover>
+  );
+}

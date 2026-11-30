@@ -1,0 +1,89 @@
+"use client";
+
+import { createStore, del, delMany, get, keys, set, type UseStore } from "idb-keyval";
+
+/**
+ * Stored narration: one compressed clip per sentence, kept in IndexedDB.
+ * Key: "<bookId>|<voice>|<hash of the sentence text>", so editing a sentence
+ * naturally produces a new clip, and removing a book removes its audio.
+ */
+let store: UseStore | null | undefined;
+let known: Set<string> | null = null;
+let knownLoading: Promise<Set<string>> | null = null;
+const memory = new Map<string, Blob>(); // fallback when IndexedDB is blocked
+
+function idb(): UseStore | null {
+  if (store !== undefined) return store;
+  try {
+    store = typeof indexedDB !== "undefined" ? createStore("narrate-audio", "clips") : null;
+  } catch {
+    store = null;
+  }
+  return store;
+}
+
+/** 53-bit hash of a string (two FNV-1a passes), good enough to key sentences. */
+export function textHash(s: string): string {
+  let h1 = 0x811c9dc5;
+  let h2 = 0x01000193 ^ s.length;
+  for (let i = 0; i < s.length; i++) {
+    const c = s.charCodeAt(i);
+    h1 = Math.imul(h1 ^ c, 16777619);
+    h2 = Math.imul(h2 ^ c, 2246822519);
+  }
+  return (h1 >>> 0).toString(36) + (h2 >>> 0).toString(36) + s.length.toString(36);
+}
+
+export function clipKey(bookId: string, voice: string, text: string): string {
+  return `${bookId}|${voice}|${textHash(text)}`;
+}
+
+export function knownClips(): Promise<Set<string>> {
+  if (known) return Promise.resolve(known);
+  knownLoading ??= (async () => {
+    const s = idb();
+    const list = s ? await keys(s).catch(() => []) : [];
+    known = new Set(list.map(String));
+    for (const k of memory.keys()) known.add(k);
+    return known;
+  })();
+  return knownLoading;
+}
+
+export async function getClip(key: string): Promise<Blob | undefined> {
+  const m = memory.get(key);
+  if (m) return m;
+  const s = idb();
+  if (!s) return undefined;
+  try {
+    return await get<Blob>(key, s);
+  } catch {
+    return undefined;
+  }
+}
+
+export async function putClip(key: string, blob: Blob): Promise<void> {
+  (await knownClips()).add(key);
+  const s = idb();
+  if (!s) {
+    memory.set(key, blob);
+    return;
+  }
+  try {
+    await set(key, blob, s);
+  } catch {
+    memory.set(key, blob);
+  }
+}
+
+export async function deleteBookClips(bookId: string): Promise<void> {
+  const k = await knownClips();
+  const prefix = `${bookId}|`;
+  const doomed = [...k].filter((x) => x.startsWith(prefix));
+  doomed.forEach((x) => {
+    k.delete(x);
+    memory.delete(x);
+  });
+  const s = idb();
+  if (s && doomed.length) await delMany(doomed, s).catch(() => Promise.all(doomed.map((x) => del(x, s).catch(() => {}))));
+}
