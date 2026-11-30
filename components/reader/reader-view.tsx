@@ -148,20 +148,39 @@ export function ReaderView({ id }: { id: string }) {
   );
 
   // ── Persist progress as narration moves ───────────────────────────────────
+  // Also when the page is hidden or closed, and whenever the narrator recovers
+  // from a stall, so after any crash the book reopens at the right sentence.
   useEffect(() => {
     if (!index || !book) return;
-    return usePlayerStore.subscribe((s, prev) => {
-      if (s.bookId !== id || (s.index === prev.index && s.status === prev.status)) return;
-      const pos = positionFor(index, s.index);
+    const save = (i: number, status: string) => {
+      const pos = positionFor(index, i);
       if (!pos) return;
-      const seg = index.segments[s.index];
+      const seg = index.segments[i];
       setProgress(id, {
         position: pos,
-        percent: s.status === "ended" ? 1 : index.totalWords ? index.wordsBefore[s.index] / index.totalWords : 0,
+        percent: status === "ended" ? 1 : index.totalWords ? index.wordsBefore[i] / index.totalWords : 0,
         chapterTitle: seg ? book.chapters[seg.chapterIndex]?.title : undefined,
         updatedAt: Date.now(),
       });
+    };
+    const saveNow = () => {
+      const s = usePlayerStore.getState();
+      if (s.bookId === id) save(s.index, s.status);
+    };
+    const onHidden = () => document.visibilityState === "hidden" && saveNow();
+    narrator.setPersistHandler(saveNow);
+    window.addEventListener("pagehide", saveNow);
+    document.addEventListener("visibilitychange", onHidden);
+    const unsubscribe = usePlayerStore.subscribe((s, prev) => {
+      if (s.bookId !== id || (s.index === prev.index && s.status === prev.status)) return;
+      save(s.index, s.status);
     });
+    return () => {
+      unsubscribe();
+      narrator.setPersistHandler(null);
+      window.removeEventListener("pagehide", saveNow);
+      document.removeEventListener("visibilitychange", onHidden);
+    };
   }, [index, book, id, setProgress]);
 
   useEffect(() => {

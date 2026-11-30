@@ -11,20 +11,33 @@ import { useSettingsStore } from "@/lib/store/settings-store";
 import type { NarrationIndex } from "@/lib/text/narration";
 import { formatDuration, WORDS_PER_MINUTE } from "@/lib/text/narration";
 import { useKokoroStore } from "@/lib/tts/kokoro/engine";
-import { measureOffline, saveBookOffline, stopSavingOffline, useOfflineStore } from "@/lib/tts/kokoro/offline";
+import { measureOffline, resumeSavingOffline, startAutoSave, stopAutoSave, stopSavingOffline, useOfflineStore } from "@/lib/tts/kokoro/offline";
 import { DEFAULT_KOKORO_VOICE, KOKORO_VOICES } from "@/lib/tts/kokoro/voices";
 
-/** Generates and stores the whole book's narration so it plays with no connection. */
+/**
+ * Generates and stores the whole book's narration so it plays with no
+ * connection. While the book is open and the narrator is loaded this happens
+ * by itself in the background (pausable here).
+ */
 export function OfflineButton({ bookId, index }: { bookId: string; index: NarrationIndex }) {
   const provider = useSettingsStore((s) => s.provider);
   const voice = useSettingsStore((s) => s.voices.kokoro) ?? DEFAULT_KOKORO_VOICE;
   const job = useOfflineStore((s) => s.jobs[bookId]);
+  const paused = useOfflineStore((s) => Boolean(s.paused[bookId]));
   const speed = useKokoroStore((s) => s.speed);
+  const modelReady = useKokoroStore((s) => s.status === "ready");
   const texts = useMemo(() => index.segments.map((s) => s.text), [index]);
 
   useEffect(() => {
     if (provider === "kokoro") void measureOffline(bookId, texts, voice);
   }, [provider, bookId, texts, voice]);
+
+  // Save the book by itself while it's open and the narrator is loaded.
+  useEffect(() => {
+    if (provider !== "kokoro" || !modelReady || paused) return;
+    startAutoSave(bookId, texts, voice, usePlayerStore.getState().index);
+    return () => stopAutoSave(bookId);
+  }, [provider, modelReady, paused, bookId, texts, voice]);
 
   if (provider !== "kokoro") return null;
 
@@ -48,11 +61,15 @@ export function OfflineButton({ bookId, index }: { bookId: string; index: Narrat
         </PopoverTrigger>
       </Tooltip>
       <PopoverContent align="end" className="w-80">
-        <p className="text-sm font-medium">{complete ? "Ready to listen offline" : "Listen without a connection"}</p>
+        <p className="text-sm font-medium">{complete ? "Ready to listen offline" : running ? "Saving this book" : "Listen without a connection"}</p>
         <p className="mt-1 text-xs leading-relaxed text-muted-foreground">
           {complete
             ? `Every sentence is stored on this device in ${voiceName}'s voice. It plays in airplane mode at any speed.`
-            : `Narrate generates every sentence in ${voiceName}'s voice and stores it on this device. Keep this page open; plugging in your phone helps.`}
+            : running && job?.auto
+              ? `While this book is open, Narrate saves every sentence in ${voiceName}'s voice on this device, a little ahead of where you're listening, so it plays with no connection. Plugging in your phone helps.`
+              : paused
+                ? "Saving is paused for this book. Narration still plays; it just won't be stored ahead of time."
+                : `Narrate generates every sentence in ${voiceName}'s voice and stores it on this device. Keep this page open; plugging in your phone helps.`}
         </p>
         <div className="mt-4 flex items-center gap-3">
           <Progress value={pct} aria-label="Saved for offline" />
@@ -70,9 +87,9 @@ export function OfflineButton({ bookId, index }: { bookId: string; index: Narrat
                 Pause saving
               </Button>
             ) : (
-              <Button size="sm" onClick={() => void saveBookOffline(bookId, texts, voice, usePlayerStore.getState().index)}>
+              <Button size="sm" onClick={() => void resumeSavingOffline(bookId, texts, voice, usePlayerStore.getState().index)}>
                 <CloudDownloadIcon />
-                {done > 0 ? "Continue saving" : "Save whole book"}
+                {done > 0 || paused ? "Continue saving" : "Save whole book"}
               </Button>
             )}
           </div>

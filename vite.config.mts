@@ -14,6 +14,28 @@ const root = path.dirname(fileURLToPath(import.meta.url));
  */
 const pwa = process.env.NARRATE_TARGET === "pwa";
 
+/**
+ * Test-only build (`npm run build:pwa-fake` → dist-pwa-fake/): swaps the real
+ * voice model for test/fake-kokoro.worker.ts (tones of a known length, with
+ * controllable delays and hangs) and exposes the app's stores to the test
+ * script. Nothing under test/ is referenced by the normal source, so it can't
+ * reach a production build; scripts/check-no-test-shim.mjs verifies that.
+ */
+const fakeKokoro = process.env.NARRATE_FAKE_KOKORO === "1";
+const fakeKokoroPlugin: Plugin = {
+  name: "narrate-fake-kokoro",
+  enforce: "pre",
+  transform(code, id) {
+    const file = id.split("?")[0];
+    if (file.endsWith("/lib/tts/kokoro/engine.ts")) {
+      if (!code.includes('"./kokoro.worker.ts"')) throw new Error("fake-kokoro: worker URL not found in engine.ts");
+      return code.replace('"./kokoro.worker.ts"', '"../../../test/fake-kokoro.worker.ts"');
+    }
+    if (file.endsWith("/artifact/main.tsx")) return `import "../test/test-hooks";\n${code}`;
+    return null;
+  },
+};
+
 const appleTags: Plugin = {
   name: "narrate-apple-tags",
   transformIndexHtml: (html) =>
@@ -35,6 +57,7 @@ export default defineConfig({
   base: "./",
   publicDir: path.join(root, "public"),
   plugins: [
+    ...(fakeKokoro ? [fakeKokoroPlugin] : []),
     react(),
     tailwindcss(),
     ...(pwa
@@ -84,7 +107,7 @@ export default defineConfig({
   resolve: { alias: { "@": root } },
   worker: { format: "es" },
   build: {
-    outDir: path.join(root, pwa ? "dist-pwa" : "dist-artifact"),
+    outDir: path.join(root, fakeKokoro ? "dist-pwa-fake" : pwa ? "dist-pwa" : "dist-artifact"),
     emptyOutDir: true,
     target: "es2022",
     chunkSizeWarningLimit: 4000,

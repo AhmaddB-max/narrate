@@ -76,6 +76,14 @@ export async function putClip(key: string, blob: Blob): Promise<void> {
   }
 }
 
+/** Forget one stored clip (e.g. it turned out to be damaged), so it gets made again. */
+export async function deleteClip(key: string): Promise<void> {
+  (await knownClips()).delete(key);
+  memory.delete(key);
+  const s = idb();
+  if (s) await del(key, s).catch(() => {});
+}
+
 export async function deleteBookClips(bookId: string): Promise<void> {
   const k = await knownClips();
   const prefix = `${bookId}|`;

@@ -1,6 +1,9 @@
 "use client";
 
 import { create } from "zustand";
+import { logDiag, logSynth, registerDiagnosticsContext } from "@/lib/diagnostics";
+import { isWebKit } from "@/lib/platform/webkit";
+import { useSettingsStore } from "@/lib/store/settings-store";
 import { getClip, putClip } from "./clip-cache";
 
 /**
@@ -76,16 +79,47 @@ let restarting = false;
 let quietStart = false;
 let watchdog: ReturnType<typeof setTimeout> | null = null;
 let restTimer: ReturnType<typeof setTimeout> | null = null;
+/** When the worker last said anything (progress, ready, a clip): proof of life for the player's watchdog. */
+let lastActivityAt = 0;
+let runningSince = 0;
+let crashes: number[] = [];
 
-async function pickDevice(): Promise<"webgpu" | "wasm"> {
+async function hasWebGPU(): Promise<boolean> {
   try {
     const gpu = (navigator as unknown as { gpu?: { requestAdapter(): Promise<unknown> } }).gpu;
-    if (gpu && (await gpu.requestAdapter())) return "webgpu";
+    return Boolean(gpu && (await gpu.requestAdapter()));
   } catch {
-    /* no WebGPU */
+    return false;
   }
-  return "wasm";
 }
+
+/**
+ * Where the model should run. "Automatic" means the processor on Apple's
+ * WebKit (every iPhone browser, Safari on the Mac), whose graphics-chip path
+ * is the likeliest thing to hang the whole device, and the graphics chip
+ * elsewhere when there is one. The person can override it in Settings.
+ */
+export async function pickDevice(): Promise<"webgpu" | "wasm"> {
+  const pref = useSettingsStore.getState().narratorDevice;
+  if (pref === "cpu") return "wasm";
+  if (pref === "auto" && isWebKit()) return "wasm";
+  return (await hasWebGPU()) ? "webgpu" : "wasm";
+}
+
+registerDiagnosticsContext("Narrator", () => {
+  const s = useKokoroStore.getState();
+  return {
+    status: s.status,
+    device: s.device ?? currentDevice,
+    speed: s.speed ? Number(s.speed.toFixed(2)) : undefined,
+    pref: useSettingsStore.getState().narratorDevice,
+    webkit: isWebKit(),
+    queued: queue.length,
+    running: Boolean(running),
+    clipsSinceStart,
+    silentForMs: lastActivityAt ? Math.round(performance.now() - lastActivityAt) : null,
+  };
+});
 
 function clearTimers() {
   if (watchdog) clearTimeout(watchdog);
@@ -100,9 +134,14 @@ function startWorker(device: "webgpu" | "wasm", quiet = false) {
   currentDevice = device;
   quietStart = quiet;
   clipsSinceStart = 0;
-  worker = new Worker(new URL("./kokoro.worker.ts", import.meta.url), { type: "module" });
+  lastActivityAt = performance.now();
+  const w = new Worker(new URL("./kokoro.worker.ts", import.meta.url), { type: "module" });
+  worker = w;
   if (!quiet) useKokoroStore.setState({ status: "downloading", progress: 0, device, error: undefined });
-  worker.onmessage = (e: MessageEvent) => {
+  const startedAt = performance.now();
+  w.onmessage = (e: MessageEvent) => {
+    if (worker !== w) return; // a message from a worker we've since replaced
+    lastActivityAt = performance.now();
     const m = e.data as
       | { type: "progress"; loaded: number; total: number }
       | { type: "ready"; device: "webgpu" | "wasm" }
@@ -114,12 +153,16 @@ function startWorker(device: "webgpu" | "wasm", quiet = false) {
       const progress = m.total ? m.loaded / m.total : 0;
       useKokoroStore.setState({ status: progress >= 0.999 ? "warming" : "downloading", progress });
     } else if (m.type === "ready") {
+      if (!quietStart || device !== useKokoroStore.getState().device) {
+        logDiag("model-ready", undefined, { device: m.device, ms: Math.round(performance.now() - startedAt) });
+      }
       restarting = false;
       quietStart = false;
       useKokoroStore.setState({ status: "ready", progress: 1, device: m.device });
       readyResolve?.();
       pump();
     } else if (m.type === "init-error") {
+      logDiag("error", `Model failed to load on ${device}: ${m.message}`);
       restarting = false;
       if (device === "webgpu" && !triedWasm) {
         // Some GPUs/browsers can't run it; the processor path always works.
@@ -141,6 +184,7 @@ function startWorker(device: "webgpu" | "wasm", quiet = false) {
         jobsByKey.delete(job.key);
         if (m.type === "audio") {
           clipsSinceStart++;
+          logSynth(m.ms, m.duration, job.text.length, currentDevice);
           const blob = new Blob([m.mp3], { type: "audio/mpeg" });
           const secs = m.duration / Math.max(0.05, m.ms / 1000);
           const prev = useKokoroStore.getState().speed;
@@ -150,14 +194,30 @@ function startWorker(device: "webgpu" | "wasm", quiet = false) {
           // Rest for about half as long as the chip just worked (between 0.15 and 1.5 s).
           if (currentDevice === "webgpu") restMs = Math.min(1500, Math.max(150, m.ms * 0.5));
         } else {
+          logDiag("error", `Sentence failed: ${m.message}`, { chars: job.text.length });
           job.reject(new Error(m.message));
         }
       }
       schedulePump(restMs);
     }
   };
-  worker.onerror = (e) => {
+  w.onerror = (e) => {
+    if (worker !== w) return;
     clearTimers();
+    const wasReady = useKokoroStore.getState().status === "ready";
+    logDiag("worker-crash", e.message || "The voice worker stopped", { device, wasReady });
+    // A worker that was working and then died (e.g. the system reclaimed memory) is restarted, a few times at most.
+    const now = performance.now();
+    crashes = crashes.filter((t) => now - t < 5 * 60_000);
+    if (wasReady && crashes.length < 3) {
+      crashes.push(now);
+      const stuck = running;
+      running = null;
+      if (stuck) queue.unshift(stuck);
+      restarting = true;
+      startWorker(currentDevice, true);
+      return;
+    }
     restarting = false;
     useKokoroStore.setState({ status: "error", error: e.message || "The narrator voice stopped working." });
     readyReject?.(new Error("The narrator voice stopped working."));
@@ -169,7 +229,7 @@ function startWorker(device: "webgpu" | "wasm", quiet = false) {
     }
     failQueued(new Error("The narrator voice stopped working."));
   };
-  worker.postMessage({ type: "init", device, dtype: device === "webgpu" ? "fp32" : "q8" });
+  w.postMessage({ type: "init", device, dtype: device === "webgpu" ? "fp32" : "q8" });
 }
 
 function failQueued(err: Error) {
@@ -205,6 +265,7 @@ function schedulePump(restMs: number) {
 
 function recycle() {
   console.info(`[narrate] refreshing the voice worker after ${clipsSinceStart} sentences`);
+  logDiag("recycle", undefined, { after: clipsSinceStart, device: currentDevice });
   restarting = true;
   startWorker(currentDevice, true);
 }
@@ -231,9 +292,11 @@ function pump() {
     return;
   }
   running = job;
+  runningSince = performance.now();
   watchdog = setTimeout(() => {
     // The chip hung on one sentence: give up on it and continue on the processor.
-    console.warn("[narrate] a sentence took too long on the graphics chip; switching to the processor");
+    console.warn("[narrate] a sentence took too long; restarting the voice on the processor");
+    logDiag("worker-restart", "Sentence took too long; switching to the processor", { from: currentDevice, chars: running?.text.length });
     watchdog = null;
     const stuck = running;
     running = null;
@@ -270,6 +333,12 @@ export async function synthesize(key: string, text: string, voice: string, prior
   return p;
 }
 
+/** Move a queued sentence up the line (e.g. read-ahead that the listener has now reached). */
+export function promote(key: string, priority: number) {
+  const job = jobsByKey.get(key);
+  if (job && priority < job.priority) job.priority = priority;
+}
+
 /** Drop queued background work (e.g. the person cancelled "save for offline"). */
 export function cancelQueued(predicate: (key: string) => boolean) {
   for (let i = queue.length - 1; i >= 0; i--) {
@@ -280,4 +349,51 @@ export function cancelQueued(predicate: (key: string) => boolean) {
       job.reject(new DOMException("Cancelled", "AbortError"));
     }
   }
+}
+
+/** Is anything the listener is waiting for (or about to hear) queued or being generated? */
+export function hasForegroundWork(): boolean {
+  if (running && running.priority < PRIORITY.background) return true;
+  return queue.some((j) => j.priority < PRIORITY.background);
+}
+
+/** For the player's watchdog: is the voice worker alive and doing something? */
+export function engineHealth() {
+  return {
+    status: useKokoroStore.getState().status,
+    busy: Boolean(running) || restarting,
+    /** ms since the worker last sent anything */
+    silentForMs: lastActivityAt ? performance.now() - lastActivityAt : Infinity,
+    runningForMs: running ? performance.now() - runningSince : 0,
+  };
+}
+
+/**
+ * Throw away the worker and start a fresh one (the model reloads from local
+ * storage). Whatever it was generating goes back to the front of the queue.
+ * Used by the player's watchdog when generation seems stuck.
+ */
+export function restartWorker(reason: string) {
+  if (!worker || !ready) return;
+  logDiag("worker-restart", reason, { device: currentDevice, queued: queue.length });
+  const stuck = running;
+  running = null;
+  if (stuck) queue.unshift(stuck);
+  restarting = true;
+  startWorker(currentDevice, useKokoroStore.getState().status === "ready");
+}
+
+/** The "Voice runs on" setting changed: move the model if it's already loaded somewhere else. */
+export function applyDevicePreference() {
+  if (!worker || !ready) return;
+  triedWasm = false;
+  void pickDevice().then((device) => {
+    if (!worker || device === currentDevice) return;
+    logDiag("device-change", undefined, { from: currentDevice, to: device });
+    const stuck = running;
+    running = null;
+    if (stuck) queue.unshift(stuck);
+    restarting = true;
+    startWorker(device, false);
+  });
 }

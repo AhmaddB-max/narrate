@@ -1,8 +1,18 @@
 "use client";
 
 import { sharedAudio, unlockAudio } from "../audio-element";
-import type { SpeakCallbacks, SpeakOptions, SpeechHandle, TTSProvider, Voice } from "../types";
+import type {
+  ContinuousCallbacks,
+  ContinuousHandle,
+  ContinuousSource,
+  SpeakCallbacks,
+  SpeakOptions,
+  SpeechHandle,
+  TTSProvider,
+  Voice,
+} from "../types";
 import { clipKey } from "./clip-cache";
+import { ContinuousSession } from "./continuous";
 import { PRIORITY, synthesize } from "./engine";
 import { DEFAULT_KOKORO_VOICE, KOKORO_VOICES } from "./voices";
 
@@ -10,6 +20,9 @@ import { DEFAULT_KOKORO_VOICE, KOKORO_VOICES } from "./voices";
  * "Natural narrator": the Kokoro model running on this device.
  * Each sentence is generated once, stored, and replayed from storage forever
  * after, offline, at any speed (speed is applied at playback, pitch-preserved).
+ *
+ * Book narration uses continuous playback (./continuous.ts); `speak` is for
+ * one-off texts such as explanations and voice previews.
  */
 export class KokoroProvider implements TTSProvider {
   readonly id = "kokoro" as const;
@@ -47,6 +60,10 @@ export class KokoroProvider implements TTSProvider {
     texts.forEach((t, i) => {
       void synthesize(clipKey(this.bookId, voice, t), t, voice, i === 0 ? PRIORITY.now : PRIORITY.soon).catch(() => {});
     });
+  }
+
+  playContinuous(source: ContinuousSource, start: number, options: SpeakOptions, callbacks: ContinuousCallbacks): ContinuousHandle {
+    return new ContinuousSession(this.bookId, options.voiceId || DEFAULT_KOKORO_VOICE, source, start, { ...options }, callbacks);
   }
 
   speak(text: string, options: SpeakOptions, cb: SpeakCallbacks): SpeechHandle {

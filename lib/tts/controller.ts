@@ -1,13 +1,14 @@
 "use client";
 
+import { flushDiagnostics, logDiag, registerDiagnosticsContext } from "@/lib/diagnostics";
 import { usePlayerStore } from "@/lib/store/player-store";
 import { useSettingsStore } from "@/lib/store/settings-store";
-import { splitSentences } from "@/lib/text/sentences";
-import { nextBlockStart, prevBlockStart, type NarrationIndex } from "@/lib/text/narration";
+import { countWords, splitSentences } from "@/lib/text/sentences";
+import { nextBlockStart, prevBlockStart, WORDS_PER_MINUTE, type NarrationIndex } from "@/lib/text/narration";
 import { toast } from "sonner";
-import { useKokoroStore } from "./kokoro/engine";
+import { applyDevicePreference, engineHealth, restartWorker, useKokoroStore } from "./kokoro/engine";
 import { getProvider } from "./registry";
-import type { SpeechHandle, TTSProvider } from "./types";
+import type { ContinuousHandle, ContinuousSource, SpeechHandle, TTSProvider } from "./types";
 
 /**
  * NarrationController — the single owner of "what is being spoken".
@@ -19,6 +20,13 @@ import type { SpeechHandle, TTSProvider } from "./types";
  * Every speak call gets a generation number. Callbacks from an older
  * generation (a sentence we've since skipped or stopped) are ignored, which is
  * what makes rapid skipping, seeking and provider switching race-free.
+ *
+ * Providers that support continuous playback (the on-device narrator) play
+ * whole runs of sentences on their own; the controller follows along. A
+ * watchdog notices when the playhead stops moving and recovers by itself,
+ * escalating: nudge the audio, restart the voice worker, read the sentence
+ * with the device voice, and on returning to the app resume from the saved
+ * sentence. Every step is written to the diagnostics log.
  */
 
 interface BookMetaForMedia {
@@ -29,6 +37,13 @@ interface BookMetaForMedia {
 
 const PAUSE_AFTER_HEADING_MS = 750;
 const PAUSE_AFTER_PARAGRAPH_MS = 320;
+
+/** How long the playhead may stand still before the watchdog steps in (visible / hidden page). */
+const STALL_PLAYING_MS = { visible: 8_000, hidden: 25_000 } as const;
+const STALL_WAITING_MS = { visible: 20_000, hidden: 45_000 } as const;
+const CHARS_PER_SEC = 14;
+/** Give up (and show an error) after this many full rounds of recovery without any progress. */
+const MAX_RECOVERY_ROUNDS = 3;
 
 class NarrationController {
   private index: NarrationIndex | null = null;
@@ -41,12 +56,39 @@ class NarrationController {
   private asideHandle: SpeechHandle | null = null;
   private unsubscribeSettings: (() => void) | null = null;
   private lastMediaChapter = -1;
+  /** Set while the provider plays continuously (on-device narrator). */
+  private session: ContinuousHandle | null = null;
+  private source: { index: NarrationIndex; src: ContinuousSource } | null = null;
+  /** Last sign of life from sentence-by-sentence providers (and the device-voice fallback). */
+  private lastProgressAt = 0;
+  private watchdogTimer: ReturnType<typeof setInterval> | null = null;
+  private stall = { level: 0, at: 0, rounds: 0 };
+  /** Reading one sentence with the device voice because the narrator is stuck. */
+  private fallbackActive = false;
+  private fallbackTimes: number[] = [];
+  private persistHandler: (() => void) | null = null;
 
   // ── Setup ────────────────────────────────────────────────────────────────
 
   private ensureSettingsSubscription() {
     if (this.unsubscribeSettings) return;
+    this.installLifecycleHandlers();
+    registerDiagnosticsContext("Player", () => {
+      const p = usePlayerStore.getState();
+      const s = useSettingsStore.getState();
+      return {
+        status: p.status,
+        at: `${p.index}/${p.total}`,
+        provider: s.provider,
+        fallback: this.narratorUnavailable,
+        rate: s.rate,
+        hidden: document.visibilityState === "hidden",
+        session: this.session?.health(),
+        stall: this.stall,
+      };
+    });
     this.unsubscribeSettings = useSettingsStore.subscribe((s, prev) => {
+      if (s.narratorDevice !== prev.narratorDevice) applyDevicePreference();
       const playing = usePlayerStore.getState().status === "playing" || usePlayerStore.getState().status === "loading";
       if (s.provider !== prev.provider || s.voices[s.provider] !== prev.voices[prev.provider]) {
         if (s.provider === "kokoro") this.narratorUnavailable = false;
@@ -101,6 +143,22 @@ class NarrationController {
       error: null,
     });
     this.setupMediaSession();
+    this.startWatchdog();
+  }
+
+  /** The reader registers how to save the reading position; called at moments a crash could follow. */
+  setPersistHandler(fn: (() => void) | null) {
+    this.persistHandler = fn;
+  }
+
+  private persist() {
+    try {
+      // Catch up with the audio first: while the screen is off, position events may not have run.
+      this.session?.sync();
+      this.persistHandler?.();
+    } catch {
+      /* never let saving break playback */
+    }
   }
 
   /** Swap in a rebuilt index (after edits) without losing the place. */
@@ -114,9 +172,12 @@ class NarrationController {
   }
 
   unload() {
+    this.persist();
     this.halt();
     this.stopAside();
+    this.stopWatchdog();
     this.index = null;
+    this.source = null;
     usePlayerStore.setState({ bookId: null, status: "idle", word: null, total: 0, index: 0 });
     if (typeof navigator !== "undefined" && "mediaSession" in navigator) navigator.mediaSession.metadata = null;
   }
@@ -130,13 +191,17 @@ class NarrationController {
     const { status, index } = usePlayerStore.getState();
     if (status === "ended") usePlayerStore.setState({ index: 0 });
     else usePlayerStore.setState({ index: clamp(index, 0, this.index.segments.length - 1) });
+    logDiag("play", undefined, { at: usePlayerStore.getState().index, provider: this.provider().id });
+    this.resetStall();
     this.speakCurrent();
   }
 
   pause() {
+    this.session?.sync();
     this.halt();
     usePlayerStore.setState({ status: "paused", word: null });
     this.updateMediaState();
+    this.persist();
   }
 
   toggle() {
@@ -152,6 +217,7 @@ class NarrationController {
     const keepPlaying = opts.autoplay ?? (status === "playing" || status === "loading");
     if (opts.autoplay) this.provider().unlock?.();
     this.halt();
+    this.resetStall();
     usePlayerStore.setState({ index: clamp(target, 0, this.index.segments.length - 1), word: null });
     if (keepPlaying) this.speakCurrent();
     else usePlayerStore.setState({ status: status === "idle" ? "idle" : "paused" });
@@ -183,12 +249,103 @@ class NarrationController {
     this.gapTimer = this.restartTimer = null;
     this.handle?.stop();
     this.handle = null;
+    this.session = null;
+    this.fallbackActive = false;
+  }
+
+  private sourceFor(index: NarrationIndex): ContinuousSource {
+    if (this.source?.index === index) return this.source.src;
+    const src: ContinuousSource = {
+      count: index.segments.length,
+      text: (i) => index.segments[i]?.text ?? "",
+      pauseAfterMs: (i) => {
+        const seg = index.segments[i];
+        return !seg ? 0 : seg.isHeading ? PAUSE_AFTER_HEADING_MS : seg.endsBlock ? PAUSE_AFTER_PARAGRAPH_MS : 0;
+      },
+    };
+    this.source = { index, src };
+    return src;
+  }
+
+  /** Continuous playback: the provider plays on its own; we follow its position. */
+  private startContinuous(provider: TTSProvider, i: number, token: number) {
+    const index = this.index;
+    if (!index || !provider.playContinuous) return;
+    const session = provider.playContinuous(this.sourceFor(index), i, this.speakOptions(), {
+      onPlaying: () => {
+        if (token !== this.gen) return;
+        if (usePlayerStore.getState().status !== "playing") {
+          usePlayerStore.setState({ status: "playing", error: null });
+          this.updateMediaState();
+        }
+      },
+      onWaiting: () => {
+        if (token !== this.gen) return;
+        usePlayerStore.setState({ status: "loading", word: null });
+      },
+      onSegment: (k) => {
+        if (token !== this.gen) return;
+        usePlayerStore.setState({ index: k, word: null });
+        const seg = index.segments[k];
+        if (seg) this.updateMediaMetadata(seg.chapterIndex);
+      },
+      onBoundary: (k, charIndex, charLength) => {
+        if (token !== this.gen || !useSettingsStore.getState().wordHighlight || usePlayerStore.getState().index !== k) return;
+        usePlayerStore.setState({ word: [charIndex, charIndex + charLength] });
+      },
+      onWordClear: () => {
+        if (token !== this.gen || !usePlayerStore.getState().word) return;
+        usePlayerStore.setState({ word: null });
+      },
+      onEnd: () => {
+        if (token !== this.gen) return;
+        this.handle = this.session = null;
+        usePlayerStore.setState({ status: "ended", word: null });
+        this.updateMediaState();
+        this.persist();
+        logDiag("ended");
+      },
+      onError: (err) => {
+        if (token !== this.gen) return;
+        logDiag("error", err.message, { at: usePlayerStore.getState().index });
+        this.halt();
+        this.handleNarratorError(err);
+      },
+      onExternalPause: () => {
+        if (token !== this.gen) return;
+        // The system paused us (call, headphones out, another app): respect it rather than fight it.
+        this.pause();
+      },
+    });
+    if (token !== this.gen) {
+      session.stop();
+      return;
+    }
+    this.session = session;
+    this.handle = session;
+  }
+
+  private handleNarratorError(err: Error) {
+    if (this.provider().id === "kokoro" && useKokoroStore.getState().status === "error" && !this.narratorUnavailable) {
+      // Keep reading with the device's own voice instead of stopping.
+      this.narratorUnavailable = true;
+      logDiag("fallback-voice", "Narrator unavailable; using the device voice", { error: useKokoroStore.getState().error });
+      toast("Using your device's voice for now", {
+        description: "The natural narrator couldn't be loaded. Check your connection, then choose it again in Settings.",
+      });
+      this.speakCurrent();
+      return;
+    }
+    usePlayerStore.setState({ status: "error", error: err.message, word: null });
+    this.updateMediaState();
+    this.persist();
   }
 
   private restartSoon(delay: number) {
     if (this.restartTimer) clearTimeout(this.restartTimer);
     this.restartTimer = setTimeout(() => {
       this.halt();
+      this.resetStall(); // a settings change is a fresh start, not a continuing stall
       this.speakCurrent();
     }, delay);
   }
@@ -212,22 +369,31 @@ class NarrationController {
     }
     usePlayerStore.setState({ status: usePlayerStore.getState().status === "playing" ? "playing" : "loading", error: null, word: null });
     this.updateMediaMetadata(seg.chapterIndex);
+    this.lastProgressAt = performance.now();
+    if (provider.playContinuous) {
+      this.startContinuous(provider, i, token);
+      return;
+    }
     const options = this.speakOptions();
 
     this.handle = provider.speak(seg.text, options, {
       onStart: () => {
         if (token !== this.gen) return;
+        this.markProgress();
         usePlayerStore.setState({ status: "playing" });
         this.updateMediaState();
       },
       onBoundary: (charIndex, charLength) => {
-        if (token !== this.gen || !useSettingsStore.getState().wordHighlight) return;
+        if (token !== this.gen) return;
+        this.markProgress();
+        if (!useSettingsStore.getState().wordHighlight) return;
         const len = charLength ?? (seg.text.slice(charIndex).match(/^\S+/)?.[0].length ?? 1);
         usePlayerStore.setState({ word: [charIndex, charIndex + len] });
       },
       onEnd: () => {
         if (token !== this.gen) return;
         this.handle = null;
+        this.markProgress();
         const nextIndex = i + 1;
         if (nextIndex >= index.segments.length) {
           usePlayerStore.setState({ status: "ended", word: null });
@@ -246,16 +412,8 @@ class NarrationController {
       onError: (err) => {
         if (token !== this.gen) return;
         this.handle = null;
-        if (provider.id === "kokoro" && useKokoroStore.getState().status === "error" && !this.narratorUnavailable) {
-          // Keep reading with the device's own voice instead of stopping.
-          this.narratorUnavailable = true;
-          toast("Using your device's voice for now", {
-            description: "The natural narrator couldn't be downloaded. Check your connection, then choose it again in Settings.",
-          });
-          this.speakCurrent();
-          return;
-        }
-        usePlayerStore.setState({ status: "error", error: err.message, word: null });
+        logDiag("error", err.message, { provider: provider.id, at: i });
+        this.handleNarratorError(err);
       },
     });
 
@@ -264,6 +422,222 @@ class NarrationController {
       index.segments.slice(i + 1, i + 1 + (provider.prefetchDepth ?? 2)).map((s) => s.text),
       options,
     );
+  }
+
+  // ── Watchdog: notice a stuck player and recover by itself ────────────────
+
+  private markProgress() {
+    this.lastProgressAt = performance.now();
+  }
+
+  private resetStall() {
+    this.stall = { level: 0, at: 0, rounds: 0 };
+  }
+
+  private startWatchdog() {
+    if (this.watchdogTimer || typeof window === "undefined") return;
+    this.watchdogTimer = setInterval(() => this.checkStall(), 1000);
+  }
+
+  private stopWatchdog() {
+    if (this.watchdogTimer) clearInterval(this.watchdogTimer);
+    this.watchdogTimer = null;
+    this.resetStall();
+  }
+
+  /** What the playhead is doing now: how long it's been still, how long we tolerate that, and the last real progress. */
+  private assess(): { kind: "playing" | "waiting" | "sentence"; idle: number; limit: number; progressAt: number } | null {
+    const now = performance.now();
+    const hidden = document.visibilityState === "hidden";
+    if (this.session && !this.fallbackActive) {
+      const h = this.session.health();
+      if (h.mode === "playing") {
+        return { kind: "playing", idle: now - Math.max(h.progressAt, h.modeSince), limit: hidden ? STALL_PLAYING_MS.hidden : STALL_PLAYING_MS.visible, progressAt: h.progressAt };
+      }
+      if (h.mode === "waiting" || h.mode === "starting") {
+        const engine = engineHealth();
+        // Downloading or starting the model shows its own progress; that isn't a stall.
+        if (engine.status !== "ready") return null;
+        // Slow devices need more time for long sentences: allow three times the expected work.
+        const speed = useKokoroStore.getState().speed ?? 0.5;
+        const text = this.index?.segments[h.segment]?.text ?? "";
+        const expected = (text.length / CHARS_PER_SEC / Math.max(0.1, speed)) * 1000 * 3;
+        const base = hidden ? STALL_WAITING_MS.hidden : STALL_WAITING_MS.visible;
+        // The worker talking (finishing other sentences) also counts as alive.
+        const idle = Math.min(now - h.modeSince, engine.silentForMs);
+        return { kind: "waiting", idle, limit: Math.max(base, expected), progressAt: h.progressAt };
+      }
+      return null;
+    }
+    // Sentence-by-sentence providers (and the device-voice fallback): allow for long sentences without word events.
+    const seg = this.index?.segments[usePlayerStore.getState().index];
+    const rate = useSettingsStore.getState().rate;
+    const est = seg ? ((countWords(seg.text) / WORDS_PER_MINUTE) * 60_000) / rate : 10_000;
+    return { kind: "sentence", idle: now - this.lastProgressAt, limit: 15_000 + 2 * est, progressAt: this.lastProgressAt };
+  }
+
+  private checkStall() {
+    const { status, aside } = usePlayerStore.getState();
+    if ((status !== "playing" && status !== "loading") || aside !== "idle" || !this.index) {
+      if (this.stall.level) this.resetStall();
+      return;
+    }
+    const a = this.assess();
+    if (!a) return;
+    if (this.stall.level > 0 && a.progressAt > this.stall.at) {
+      logDiag("recovered", undefined, { level: this.stall.level, at: usePlayerStore.getState().index });
+      this.persist();
+      this.resetStall();
+    }
+    if (a.idle < a.limit) return;
+    // Give the previous step a full period to work before the next one.
+    if (this.stall.level > 0 && performance.now() - this.stall.at < a.limit) return;
+    this.escalate(a.kind, a.idle);
+  }
+
+  private escalate(kind: "playing" | "waiting" | "sentence", idle: number) {
+    const i = usePlayerStore.getState().index;
+    const hidden = document.visibilityState === "hidden";
+    let level = this.stall.level + 1;
+    if (level > 3) {
+      level = 1;
+      this.stall.rounds++;
+    }
+    this.stall.level = level;
+    this.stall.at = performance.now();
+    logDiag("stall", `${kind}: no progress for ${Math.round(idle / 1000)} s`, { level, at: i, hidden, rounds: this.stall.rounds });
+    this.persist();
+    if (this.stall.rounds >= MAX_RECOVERY_ROUNDS) {
+      logDiag("error", "Gave up recovering");
+      this.halt();
+      usePlayerStore.setState({ status: "error", error: "Narration stopped responding. Press play to try again.", word: null });
+      this.updateMediaState();
+      this.resetStall();
+      return;
+    }
+
+    if (kind === "sentence") {
+      if (this.fallbackActive) {
+        // The device voice is stuck too: move on to the next sentence with the narrator.
+        logDiag("recover", "device voice stuck; moving on", { at: i });
+        this.halt();
+        this.advanceAfterFallback(i);
+        return;
+      }
+      logDiag("recover", "restarting the sentence", { at: i });
+      this.halt();
+      this.speakCurrent();
+      return;
+    }
+
+    if (level === 1 && this.session) {
+      logDiag("recover", `level 1: ${this.session.kick()}`, { at: i });
+      return;
+    }
+    if (level <= 2) {
+      const engine = engineHealth();
+      if (kind === "waiting" || (engine.busy && engine.silentForMs > 15_000)) restartWorker("the player was waiting on it");
+      logDiag("recover", "level 2: restarted playback from the current sentence", { at: i, workerRestarted: kind === "waiting" });
+      this.halt();
+      this.speakCurrent();
+      return;
+    }
+    logDiag("recover", "level 3: reading this sentence with the device voice", { at: i });
+    this.speakWithDeviceVoice(i);
+  }
+
+  /** Read one sentence with the device's own voice, then hand back to the narrator. */
+  private speakWithDeviceVoice(i: number) {
+    const seg = this.index?.segments[i];
+    const ws = getProvider("web-speech");
+    this.halt();
+    if (!seg || !ws.isSupported()) {
+      this.speakCurrent();
+      return;
+    }
+    const now = performance.now();
+    this.fallbackTimes = this.fallbackTimes.filter((t) => now - t < 5 * 60_000);
+    this.fallbackTimes.push(now);
+    if (this.fallbackTimes.length >= 3 && !this.narratorUnavailable) {
+      // The narrator keeps getting stuck: let the device voice carry on until the person picks the narrator again.
+      this.narratorUnavailable = true;
+      logDiag("fallback-voice", "Narrator keeps stalling; switching to the device voice for now", { at: i });
+      toast("Using your device's voice for now", {
+        description: "The natural narrator kept stalling on this device. Choose it again in Settings to retry.",
+      });
+    }
+    const token = ++this.gen;
+    this.fallbackActive = true;
+    this.lastProgressAt = now;
+    logDiag("fallback-voice", "One sentence read with the device voice", { at: i });
+    const s = useSettingsStore.getState();
+    usePlayerStore.setState({ status: "playing", index: i, word: null });
+    this.handle = ws.speak(seg.text, { voiceId: s.voices["web-speech"], rate: s.rate, volume: this.volume() }, {
+      onStart: () => token === this.gen && this.markProgress(),
+      onBoundary: (charIndex, charLength) => {
+        if (token !== this.gen) return;
+        this.markProgress();
+        if (!useSettingsStore.getState().wordHighlight) return;
+        const len = charLength ?? (seg.text.slice(charIndex).match(/^\S+/)?.[0].length ?? 1);
+        usePlayerStore.setState({ word: [charIndex, charIndex + len] });
+      },
+      onEnd: () => {
+        if (token !== this.gen) return;
+        this.markProgress();
+        this.advanceAfterFallback(i);
+      },
+      onError: () => {
+        if (token !== this.gen) return;
+        this.advanceAfterFallback(i);
+      },
+    });
+  }
+
+  private advanceAfterFallback(i: number) {
+    this.handle = null;
+    this.fallbackActive = false;
+    if (!this.index) return;
+    if (i + 1 >= this.index.segments.length) {
+      usePlayerStore.setState({ status: "ended", word: null });
+      this.updateMediaState();
+      return;
+    }
+    usePlayerStore.setState({ index: i + 1, word: null });
+    this.persist();
+    this.speakCurrent();
+  }
+
+  private lifecycleInstalled = false;
+
+  /** Save the place when the page is hidden or closed; resume if we come back to a stuck player. */
+  private installLifecycleHandlers() {
+    if (this.lifecycleInstalled || typeof window === "undefined") return;
+    this.lifecycleInstalled = true;
+    const save = () => {
+      this.persist();
+      flushDiagnostics();
+    };
+    window.addEventListener("pagehide", save);
+    document.addEventListener("visibilitychange", () => {
+      if (document.visibilityState === "hidden") save();
+      else this.resumeIfStuck("visible");
+    });
+    window.addEventListener("pageshow", (e) => {
+      if ((e as PageTransitionEvent).persisted) this.resumeIfStuck("pageshow");
+    });
+  }
+
+  private resumeIfStuck(reason: string) {
+    const { status, aside } = usePlayerStore.getState();
+    if ((status !== "playing" && status !== "loading") || aside !== "idle" || !this.index) return;
+    const a = this.assess();
+    if (!a) return;
+    // Back in view and the playhead hasn't moved for a few seconds: start again from the saved sentence.
+    const stuck = a.kind === "playing" ? a.idle > 3000 : a.idle > Math.min(a.limit, 10_000);
+    if (!stuck) return;
+    logDiag("resume-visible", `${reason}: ${a.kind} idle ${Math.round(a.idle / 1000)} s`, { at: usePlayerStore.getState().index });
+    this.halt();
+    this.speakCurrent();
   }
 
   // ── Aside channel (explanations read aloud) ──────────────────────────────

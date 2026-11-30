@@ -43,6 +43,54 @@ export interface SpeechHandle {
   setVolume?(volume: number): boolean;
 }
 
+/**
+ * Continuous playback (optional, on-device narrator only): instead of one
+ * sentence per call, the provider plays a whole run of sentences, with the
+ * pauses between them baked into the audio, so playback carries on even when
+ * the browser stops running the page's code (screen locked, app in the
+ * background). The controller still owns position, highlighting and recovery.
+ */
+export interface ContinuousSource {
+  readonly count: number;
+  text(index: number): string;
+  /** Silence after this sentence, at 1× speed. */
+  pauseAfterMs(index: number): number;
+}
+
+export interface ContinuousCallbacks {
+  /** Real narration (not a placeholder) is audible. */
+  onPlaying(): void;
+  /** The next sentence isn't ready yet; playback waits for it. */
+  onWaiting(): void;
+  /** The listener has reached this sentence. */
+  onSegment(index: number): void;
+  onBoundary(index: number, charIndex: number, charLength: number): void;
+  /** Between sentences: no word is being spoken. */
+  onWordClear(): void;
+  onEnd(): void;
+  onError(error: Error): void;
+  /** The system paused the audio (call, headphones unplugged, another app). */
+  onExternalPause(): void;
+}
+
+export interface ContinuousHealth {
+  mode: "starting" | "playing" | "waiting" | "stopped" | "ended";
+  /** Sentence being heard (or waited for). */
+  segment: number;
+  /** performance.now() when the playhead last really moved (0 = not yet). */
+  progressAt: number;
+  /** performance.now() when the current mode began. */
+  modeSince: number;
+}
+
+export interface ContinuousHandle extends SpeechHandle {
+  health(): ContinuousHealth;
+  /** Gentle nudge for a stalled player (re-issue play, ask for the sentence again). Returns what it did. */
+  kick(): string;
+  /** Report the sentence at the audio's current position now (before saving the place). */
+  sync(): void;
+}
+
 export interface TTSProvider {
   readonly id: ProviderId;
   readonly label: string;
@@ -59,5 +107,7 @@ export interface TTSProvider {
   unlock?(): void;
   /** Which book is being narrated (providers that store audio per book). */
   setBook?(bookId: string): void;
+  /** Continuous playback from `start` (see ContinuousSource). Providers without it are driven sentence by sentence. */
+  playContinuous?(source: ContinuousSource, start: number, options: SpeakOptions, callbacks: ContinuousCallbacks): ContinuousHandle;
   dispose?(): void;
 }

@@ -15,7 +15,9 @@
     "phone": "node scripts/serve-lan.mjs",
     "build:hosted": "vite build --config vite.config.mts && node scripts/postbuild-hosted.mjs",
     "preview:hosted": "vite preview --config vite.config.mts --port 4173",
-    "build:pwa": "NARRATE_TARGET=pwa vite build --config vite.config.mts && node scripts/postbuild-pwa.mjs",
+    "build:pwa": "NARRATE_TARGET=pwa vite build --config vite.config.mts && node scripts/postbuild-pwa.mjs && node scripts/check-no-test-shim.mjs dist-pwa",
+    "build:pwa-fake": "NARRATE_TARGET=pwa NARRATE_FAKE_KOKORO=1 vite build --config vite.config.mts",
+    "test:playback": "npm run build:pwa-fake && node scripts/e2e-playback.mjs",
     "preview:pwa": "NARRATE_TARGET=pwa vite preview --config vite.config.mts --port 4174"
   },
   "dependencies": {

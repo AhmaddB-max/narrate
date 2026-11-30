@@ -7,6 +7,8 @@ import type { ProviderId } from "@/lib/tts/types";
 
 export type ReaderFont = "serif" | "sans";
 export type ReaderWidth = "narrow" | "normal" | "wide";
+/** Where the on-device narrator runs: chosen for this device, the graphics chip (WebGPU) or the processor (WebAssembly). */
+export type NarratorDevice = "auto" | "gpu" | "cpu";
 
 export interface SettingsState {
   // Narration
@@ -16,6 +18,7 @@ export interface SettingsState {
   rate: number;
   volume: number;
   muted: boolean;
+  narratorDevice: NarratorDevice;
   // Reading
   font: ReaderFont;
   fontSize: number;
@@ -43,6 +46,7 @@ export const useSettingsStore = create<SettingsState>()(
       rate: 1,
       volume: 1,
       muted: false,
+      narratorDevice: "auto",
       font: "serif",
       fontSize: 20,
       lineHeight: 1.7,

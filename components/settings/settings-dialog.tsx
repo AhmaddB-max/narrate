@@ -1,7 +1,10 @@
 "use client";
 
-import { BookOpenTextIcon, CircleCheckIcon, CircleDashedIcon, MessageSquareTextIcon, AudioLinesIcon } from "lucide-react";
+import { useState } from "react";
+import { BookOpenTextIcon, CircleCheckIcon, CircleDashedIcon, ClipboardCopyIcon, MessageSquareTextIcon, AudioLinesIcon } from "lucide-react";
 import { useTheme } from "next-themes";
+import { toast } from "sonner";
+import { Button } from "@/components/ui/button";
 import { Dialog, DialogContent, DialogDescription, DialogHeader, DialogTitle } from "@/components/ui/dialog";
 import { Label } from "@/components/ui/label";
 import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from "@/components/ui/select";
@@ -9,11 +12,12 @@ import { Slider } from "@/components/ui/slider";
 import { Switch } from "@/components/ui/switch";
 import { Tabs, TabsContent, TabsList, TabsTrigger } from "@/components/ui/tabs";
 import { useAppConfig } from "@/hooks/use-app-config";
+import { diagnosticsReport } from "@/lib/diagnostics";
 import { EXPLANATION_STYLES } from "@/lib/explain/styles";
-import { RATE_MAX, RATE_MIN, useSettingsStore, type ReaderWidth } from "@/lib/store/settings-store";
+import { RATE_MAX, RATE_MIN, useSettingsStore, type NarratorDevice, type ReaderWidth } from "@/lib/store/settings-store";
 import { PROVIDERS } from "@/lib/tts/registry";
 import type { ProviderId } from "@/lib/tts/types";
-import { cn } from "@/lib/utils";
+import { cn, copyText } from "@/lib/utils";
 import { NarratorStatus } from "./narrator-status";
 import { VoiceSelect } from "./voice-select";
 
@@ -26,6 +30,30 @@ function Row({ label, hint, children, htmlFor }: { label: string; hint?: string;
       </div>
       <div>{children}</div>
     </div>
+  );
+}
+
+function CopyDiagnosticsButton() {
+  const [busy, setBusy] = useState(false);
+  return (
+    <Button
+      size="sm"
+      variant="outline"
+      disabled={busy}
+      onClick={async () => {
+        setBusy(true);
+        try {
+          const ok = await copyText(await diagnosticsReport());
+          if (ok) toast.success("Diagnostics copied", { description: "Paste it into a message to us." });
+          else toast.error("Couldn't copy on this device");
+        } finally {
+          setBusy(false);
+        }
+      }}
+    >
+      <ClipboardCopyIcon />
+      Copy diagnostics
+    </Button>
   );
 }
 
@@ -100,6 +128,23 @@ export function SettingsDialog({ open, onOpenChange, initialTab = "voice" }: { o
                 <NarratorStatus />
               </Row>
             )}
+            {s.provider === "kokoro" && (
+              <Row
+                label="Voice runs on"
+                hint="Automatic uses the processor on iPhone, iPad and Safari, where it's most reliable, and the graphics chip elsewhere."
+              >
+                <Select value={s.narratorDevice} onValueChange={(v) => s.set({ narratorDevice: v as NarratorDevice })}>
+                  <SelectTrigger aria-label="Voice runs on">
+                    <SelectValue />
+                  </SelectTrigger>
+                  <SelectContent>
+                    <SelectItem value="auto">Automatic</SelectItem>
+                    <SelectItem value="gpu">Graphics chip (faster, larger download)</SelectItem>
+                    <SelectItem value="cpu">Processor (steadier)</SelectItem>
+                  </SelectContent>
+                </Select>
+              </Row>
+            )}
             <Row label="Voice">
               <VoiceSelect />
             </Row>
@@ -108,6 +153,9 @@ export function SettingsDialog({ open, onOpenChange, initialTab = "voice" }: { o
             </Row>
             <Row label="Volume" hint={`${Math.round(s.volume * 100)}%`}>
               <Slider min={0} max={1} step={0.05} value={[s.volume]} onValueChange={([v]) => s.set({ volume: v, muted: false })} thumbLabel="Volume" />
+            </Row>
+            <Row label="Diagnostics" hint="If narration ever stops by itself, copy this and send it to us. It stays on this device otherwise.">
+              <CopyDiagnosticsButton />
             </Row>
           </TabsContent>
 

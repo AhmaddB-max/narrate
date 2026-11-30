@@ -9,6 +9,8 @@ public/pdfjs/
 public/tessdata/
 dist-artifact/
 dist-pwa/
+dist-pwa-fake/
+test-results/
 public/icons/
 samples/
 narrate-src.tar.gz

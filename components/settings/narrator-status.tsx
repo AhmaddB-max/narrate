@@ -4,19 +4,18 @@ import { useEffect, useState } from "react";
 import { CircleCheckIcon, DownloadIcon, LoaderCircleIcon } from "lucide-react";
 import { Button } from "@/components/ui/button";
 import { Progress } from "@/components/ui/progress";
-import { ensureModel, expectedDownloadMB, useKokoroStore } from "@/lib/tts/kokoro/engine";
+import { useSettingsStore } from "@/lib/store/settings-store";
+import { ensureModel, expectedDownloadMB, pickDevice, useKokoroStore } from "@/lib/tts/kokoro/engine";
 
 /** Download state of the on-device narrator model. */
 export function NarratorStatus() {
   const { status, progress, device, error, speed } = useKokoroStore();
-  const [gpu, setGpu] = useState<boolean | null>(null);
+  const pref = useSettingsStore((s) => s.narratorDevice);
+  const [planned, setPlanned] = useState<"webgpu" | "wasm">("wasm");
   useEffect(() => {
-    const g = (navigator as unknown as { gpu?: { requestAdapter(): Promise<unknown> } }).gpu;
-    (g ? g.requestAdapter() : Promise.resolve(null))
-      .then((a) => setGpu(Boolean(a)))
-      .catch(() => setGpu(false));
-  }, []);
-  const size = expectedDownloadMB(device ?? (gpu ? "webgpu" : "wasm"));
+    void pickDevice().then(setPlanned);
+  }, [pref]);
+  const size = expectedDownloadMB(status === "idle" ? planned : (device ?? planned));
 
   if (status === "ready")
     return (
