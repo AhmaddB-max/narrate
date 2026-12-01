@@ -20,13 +20,14 @@ Two sample PDFs live in `samples/`. One is a short book with running heads, foot
 
 With no keys configured, Narrate is fully usable. It narrates with your device's voices, and "Concise summary" works offline.
 
-## Three ways to run it
+## Ways to run it
 
 | | Where | Voice | Explanations | Offline | Sync |
 | --- | --- | --- | --- | --- | --- |
 | **Offline app** (`npm run build:pwa`) | Any static host, e.g. GitHub Pages; install it from the browser's "Add to Home Screen" | **Natural narrator**: the open-source Kokoro-82M model running on the device | "Ask Claude" link or offline summary | Yes, fully | No |
 | **Claude-hosted page** (`npm run build:hosted`) | A private claude.ai link | Device voices, or Claude voices on desktop Chrome/Edge | Built in (Claude) | Needs a connection to open | Yes, across devices |
 | **Next.js server** (`npm run dev` / `start`) | Your own computer or server | Natural narrator, device voices, OpenAI, ElevenLabs | Anthropic/OpenAI with your keys | No | No |
+| **iPhone app** (`ios/`, built from Xcode) | Your own iPhone, installed with a free Apple ID ([docs/IOS-SETUP.md](docs/IOS-SETUP.md)) | **Natural narrator, native**: Kokoro-82M on the Neural Engine via Core ML, plays with the screen locked | "Ask Claude" link or offline summary | Yes, fully | No |
 
 ### The natural narrator (free, on-device)
 
@@ -39,6 +40,17 @@ Narrate runs [Kokoro-82M](https://github.com/hexgrad/kokoro) (Apache-2.0) in a W
 - If the model can't be downloaded, narration falls back to the device's voice for that session.
 
 The offline app's service worker precaches the app, fonts, pdf.js, the ONNX runtime and English OCR data. Publishing it is automated: `.github/workflows/pages.yml` builds `dist-pwa/` and pushes it to the `gh-pages` branch on every push to `main`; GitHub Pages serves that branch (Settings → Pages → Branch: `gh-pages`).
+
+### The iPhone app
+
+The same web app inside a Capacitor 8 shell (Swift Package Manager, no CocoaPods), with the voice and playback moved to
+native code in `native/narrate-audio`: [FluidAudio](https://github.com/FluidInference/FluidAudio)'s Kokoro-82M Core ML
+pipeline generates each sentence once and stores it as AAC under Application Support; an `AVAudioEngine` queue plays
+them gaplessly with the pauses baked in, speed applied with the pitch kept; the lock screen, interruptions and headphone
+changes are handled natively, and the book saves itself in the background while open. The page (`lib/tts/native/`)
+sends the whole book to the native side and mirrors its events. `npm run build:ios` refreshes the committed web
+bundle in `ios/App/App/public`; `npm run test:ios-web` checks the page against a stand-in for the native plugin.
+Setup for the iPhone: [docs/IOS-SETUP.md](docs/IOS-SETUP.md).
 
 ## Environment variables
 

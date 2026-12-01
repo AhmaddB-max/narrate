@@ -12,6 +12,7 @@ import { useHydrated } from "@/hooks/use-hydrated";
 import { deleteBook } from "@/lib/storage/db";
 import { deleteRemoteBook, useSyncStore } from "@/lib/sync/cloud";
 import { deleteBookClips } from "@/lib/tts/kokoro/clip-cache";
+import { nativeNarration } from "@/lib/tts/native/driver";
 import { useLibraryStore } from "@/lib/store/library-store";
 import { useProgressStore } from "@/lib/store/progress-store";
 import { formatDuration, WORDS_PER_MINUTE } from "@/lib/text/narration";
@@ -79,6 +80,7 @@ export function LibraryView() {
     removeMeta(id);
     void deleteRemoteBook(id);
     void deleteBookClips(id);
+    nativeNarration.deleteBook(id);
     forget(id);
     toast.success(`Removed “${title}”`);
   };

@@ -18,10 +18,14 @@
     "build:pwa": "NARRATE_TARGET=pwa vite build --config vite.config.mts && node scripts/postbuild-pwa.mjs && node scripts/check-no-test-shim.mjs dist-pwa",
     "build:pwa-fake": "NARRATE_TARGET=pwa NARRATE_FAKE_KOKORO=1 vite build --config vite.config.mts",
     "test:playback": "npm run build:pwa-fake && node scripts/e2e-playback.mjs",
-    "preview:pwa": "NARRATE_TARGET=pwa vite preview --config vite.config.mts --port 4174"
+    "preview:pwa": "NARRATE_TARGET=pwa vite preview --config vite.config.mts --port 4174",
+    "build:ios": "NARRATE_TARGET=ios vite build --config vite.config.mts && node scripts/check-no-test-shim.mjs dist-ios && cap sync ios",
+    "test:ios-web": "NARRATE_TARGET=ios vite build --config vite.config.mts && node scripts/e2e-native-mock.mjs"
   },
   "dependencies": {
     "@breezystack/lamejs": "1.2.7",
+    "@capacitor/core": "8.6.3",
+    "@capacitor/ios": "8.6.3",
     "@fontsource-variable/inter": "5.3.0",
     "@fontsource-variable/literata": "5.3.0",
     "class-variance-authority": "0.7.1",
@@ -30,6 +34,7 @@
     "kokoro-js": "1.2.1",
     "lucide-react": "1.84.0",
     "motion": "14.14.0",
+    "narrate-audio": "file:native/narrate-audio",
     "next": "16.4.6",
     "next-themes": "0.4.6",
     "pdfjs-dist": "5.7.284",
@@ -44,6 +49,7 @@
     "zustand": "5.1.0"
   },
   "devDependencies": {
+    "@capacitor/cli": "8.6.3",
     "@tailwindcss/postcss": "4.3.5",
     "@tailwindcss/vite": "4.3.5",
     "@tesseract.js-data/eng": "1.0.0",

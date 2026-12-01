@@ -8,11 +8,13 @@ import { VitePWA } from "vite-plugin-pwa";
 const root = path.dirname(fileURLToPath(import.meta.url));
 
 /**
- * Two static builds of the same app:
+ * Static builds of the same app:
  *   npm run build:hosted  → dist-artifact/  the Claude-hosted page (Claude explanations, sync)
  *   npm run build:pwa     → dist-pwa/       the installable offline app (on-device narrator)
+ *   npm run build:ios     → dist-ios/       the web part of the iPhone app (copied into ios/ by `cap sync`)
  */
 const pwa = process.env.NARRATE_TARGET === "pwa";
+const ios = process.env.NARRATE_TARGET === "ios";
 
 /**
  * Test-only build (`npm run build:pwa-fake` → dist-pwa-fake/): swaps the real
@@ -33,6 +35,22 @@ const fakeKokoroPlugin: Plugin = {
     }
     if (file.endsWith("/artifact/main.tsx")) return `import "../test/test-hooks";\n${code}`;
     return null;
+  },
+};
+
+/**
+ * iPhone app build: the voice runs natively there (native/narrate-audio), so the
+ * browser voice worker (kokoro-js + a 21 MB WebAssembly runtime) is swapped for
+ * a tiny stand-in that reports itself unavailable. Keeps the app bundle small.
+ */
+const nativeVoicePlugin: Plugin = {
+  name: "narrate-native-voice",
+  enforce: "pre",
+  transform(code, id) {
+    const file = id.split("?")[0];
+    if (!file.endsWith("/lib/tts/kokoro/engine.ts")) return null;
+    if (!code.includes('"./kokoro.worker.ts"')) throw new Error("native-voice: worker URL not found in engine.ts");
+    return code.replace('"./kokoro.worker.ts"', '"../native/no-web-voice.worker.ts"');
   },
 };
 
@@ -58,6 +76,7 @@ export default defineConfig({
   publicDir: path.join(root, "public"),
   plugins: [
     ...(fakeKokoro ? [fakeKokoroPlugin] : []),
+    ...(ios ? [nativeVoicePlugin] : []),
     react(),
     tailwindcss(),
     ...(pwa
@@ -107,7 +126,7 @@ export default defineConfig({
   resolve: { alias: { "@": root } },
   worker: { format: "es" },
   build: {
-    outDir: path.join(root, fakeKokoro ? "dist-pwa-fake" : pwa ? "dist-pwa" : "dist-artifact"),
+    outDir: path.join(root, fakeKokoro ? "dist-pwa-fake" : pwa ? "dist-pwa" : ios ? "dist-ios" : "dist-artifact"),
     emptyOutDir: true,
     target: "es2022",
     chunkSizeWarningLimit: 4000,

@@ -13,6 +13,7 @@ import { Switch } from "@/components/ui/switch";
 import { Tabs, TabsContent, TabsList, TabsTrigger } from "@/components/ui/tabs";
 import { useAppConfig } from "@/hooks/use-app-config";
 import { diagnosticsReport } from "@/lib/diagnostics";
+import { isNativeApp } from "@/lib/platform/native";
 import { EXPLANATION_STYLES } from "@/lib/explain/styles";
 import { RATE_MAX, RATE_MIN, useSettingsStore, type NarratorDevice, type ReaderWidth } from "@/lib/store/settings-store";
 import { PROVIDERS } from "@/lib/tts/registry";
@@ -64,13 +65,14 @@ export function SettingsDialog({ open, onOpenChange, initialTab = "voice" }: { o
   const available = (id: ProviderId) =>
     id === "web-speech" || id === "kokoro" || Boolean(config?.tts[id as "openai" | "elevenlabs" | "claude"]);
   const engines = PROVIDERS.filter((p) => p.where.includes(config?.env ?? "static"));
+  const native = isNativeApp();
 
   return (
     <Dialog open={open} onOpenChange={onOpenChange}>
       <DialogContent className="max-h-[min(44rem,calc(100dvh-2rem))] max-w-2xl overflow-y-auto">
         <DialogHeader>
           <DialogTitle>Settings</DialogTitle>
-          <DialogDescription>Saved in this browser and applied to every book.</DialogDescription>
+          <DialogDescription>{native ? "Saved on this iPhone and applied to every book." : "Saved in this browser and applied to every book."}</DialogDescription>
         </DialogHeader>
         <Tabs defaultValue={initialTab}>
           <TabsList className="w-full sm:w-auto">
@@ -128,7 +130,20 @@ export function SettingsDialog({ open, onOpenChange, initialTab = "voice" }: { o
                 <NarratorStatus />
               </Row>
             )}
-            {s.provider === "kokoro" && (
+            {s.provider === "kokoro" && native && (
+              <Row label="Voice runs on" hint="Automatic uses the iPhone's Neural Engine. Processor only is slower; try it if narration ever stops by itself.">
+                <Select value={s.narratorDevice === "cpu" ? "cpu" : "auto"} onValueChange={(v) => s.set({ narratorDevice: v as NarratorDevice })}>
+                  <SelectTrigger aria-label="Voice runs on">
+                    <SelectValue />
+                  </SelectTrigger>
+                  <SelectContent>
+                    <SelectItem value="auto">Automatic (Neural Engine)</SelectItem>
+                    <SelectItem value="cpu">Processor only (slower)</SelectItem>
+                  </SelectContent>
+                </Select>
+              </Row>
+            )}
+            {s.provider === "kokoro" && !native && (
               <Row
                 label="Voice runs on"
                 hint="Automatic uses the processor on iPhone, iPad and Safari, where it's most reliable, and the graphics chip elsewhere."

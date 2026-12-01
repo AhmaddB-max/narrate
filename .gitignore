@@ -10,6 +10,7 @@ public/tessdata/
 dist-artifact/
 dist-pwa/
 dist-pwa-fake/
+dist-ios/
 test-results/
 public/icons/
 samples/

@@ -1,0 +1,1 @@
+self.onmessage=e=>{let t=e.data,n=e=>self.postMessage(e);t.type===`init`?n({type:`init-error`,message:`The in-browser narrator isn't part of the iPhone app.`}):t.type===`synth`&&n({type:`synth-error`,id:t.id,message:`The in-browser narrator isn't part of the iPhone app.`})};

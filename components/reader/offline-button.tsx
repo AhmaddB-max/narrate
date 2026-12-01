@@ -6,6 +6,7 @@ import { Button } from "@/components/ui/button";
 import { Popover, PopoverContent, PopoverTrigger } from "@/components/ui/popover";
 import { Progress } from "@/components/ui/progress";
 import { Tooltip } from "@/components/ui/tooltip";
+import { isNativeApp } from "@/lib/platform/native";
 import { usePlayerStore } from "@/lib/store/player-store";
 import { useSettingsStore } from "@/lib/store/settings-store";
 import type { NarrationIndex } from "@/lib/text/narration";
@@ -13,11 +14,13 @@ import { formatDuration, WORDS_PER_MINUTE } from "@/lib/text/narration";
 import { useKokoroStore } from "@/lib/tts/kokoro/engine";
 import { measureOffline, resumeSavingOffline, startAutoSave, stopAutoSave, stopSavingOffline, useOfflineStore } from "@/lib/tts/kokoro/offline";
 import { DEFAULT_KOKORO_VOICE, KOKORO_VOICES } from "@/lib/tts/kokoro/voices";
+import { nativeNarration } from "@/lib/tts/native/driver";
 
 /**
  * Generates and stores the whole book's narration so it plays with no
  * connection. While the book is open and the narrator is loaded this happens
- * by itself in the background (pausable here).
+ * by itself in the background (pausable here). In the iPhone app the native
+ * side does the saving; this shows its progress and pauses or resumes it.
  */
 export function OfflineButton({ bookId, index }: { bookId: string; index: NarrationIndex }) {
   const provider = useSettingsStore((s) => s.provider);
@@ -27,17 +30,24 @@ export function OfflineButton({ bookId, index }: { bookId: string; index: Narrat
   const speed = useKokoroStore((s) => s.speed);
   const modelReady = useKokoroStore((s) => s.status === "ready");
   const texts = useMemo(() => index.segments.map((s) => s.text), [index]);
+  const native = isNativeApp();
 
   useEffect(() => {
-    if (provider === "kokoro") void measureOffline(bookId, texts, voice);
-  }, [provider, bookId, texts, voice]);
+    if (provider !== "kokoro") return;
+    if (native) nativeNarration.refreshOffline(bookId);
+    else void measureOffline(bookId, texts, voice);
+  }, [provider, bookId, texts, voice, native, modelReady]);
 
-  // Save the book by itself while it's open and the narrator is loaded.
+  // Save the book by itself while it's open and the narrator is loaded (natively, the app does this itself).
   useEffect(() => {
-    if (provider !== "kokoro" || !modelReady || paused) return;
+    if (native || provider !== "kokoro" || !modelReady || paused) return;
     startAutoSave(bookId, texts, voice, usePlayerStore.getState().index);
     return () => stopAutoSave(bookId);
-  }, [provider, modelReady, paused, bookId, texts, voice]);
+  }, [provider, modelReady, paused, bookId, texts, voice, native]);
+
+  const pauseSaving = () => (native ? nativeNarration.stopSaving(bookId) : stopSavingOffline(bookId));
+  const resumeSaving = () =>
+    native ? nativeNarration.saveOffline(bookId) : void resumeSavingOffline(bookId, texts, voice, usePlayerStore.getState().index);
 
   if (provider !== "kokoro") return null;
 
@@ -66,10 +76,14 @@ export function OfflineButton({ bookId, index }: { bookId: string; index: Narrat
           {complete
             ? `Every sentence is stored on this device in ${voiceName}'s voice. It plays in airplane mode at any speed.`
             : running && job?.auto
-              ? `While this book is open, Narrate saves every sentence in ${voiceName}'s voice on this device, a little ahead of where you're listening, so it plays with no connection. Plugging in your phone helps.`
+              ? native
+                ? `While this book is open, Narrate saves every sentence in ${voiceName}'s voice on this iPhone, a little ahead of where you're listening, so it plays with no connection.`
+                : `While this book is open, Narrate saves every sentence in ${voiceName}'s voice on this device, a little ahead of where you're listening, so it plays with no connection. Plugging in your phone helps.`
               : paused
                 ? "Saving is paused for this book. Narration still plays; it just won't be stored ahead of time."
-                : `Narrate generates every sentence in ${voiceName}'s voice and stores it on this device. Keep this page open; plugging in your phone helps.`}
+                : native
+                  ? `Narrate generates every sentence in ${voiceName}'s voice and stores it on this iPhone while the book is open.`
+                  : `Narrate generates every sentence in ${voiceName}'s voice and stores it on this device. Keep this page open; plugging in your phone helps.`}
         </p>
         <div className="mt-4 flex items-center gap-3">
           <Progress value={pct} aria-label="Saved for offline" />
@@ -82,12 +96,12 @@ export function OfflineButton({ bookId, index }: { bookId: string; index: Narrat
         {!complete && (
           <div className="mt-4">
             {running ? (
-              <Button variant="outline" size="sm" onClick={() => stopSavingOffline(bookId)}>
+              <Button variant="outline" size="sm" onClick={pauseSaving}>
                 <SquareIcon className="size-3 fill-current" />
                 Pause saving
               </Button>
             ) : (
-              <Button size="sm" onClick={() => void resumeSavingOffline(bookId, texts, voice, usePlayerStore.getState().index)}>
+              <Button size="sm" onClick={resumeSaving}>
                 <CloudDownloadIcon />
                 {done > 0 || paused ? "Continue saving" : "Save whole book"}
               </Button>

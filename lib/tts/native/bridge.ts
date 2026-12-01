@@ -1,0 +1,101 @@
+"use client";
+
+import { registerPlugin, type PluginListenerHandle } from "@capacitor/core";
+
+/**
+ * The web side of the native narrator in the iPhone app. The Swift side is
+ * native/narrate-audio/ios/Sources/NarrateAudioPlugin (NarrateAudioPlugin.swift
+ * lists the same methods). Only used when isNativeApp() is true.
+ */
+
+export type NativeState = "idle" | "loading" | "playing" | "paused" | "ended" | "error";
+export type NativeModelStatus = "idle" | "downloading" | "warming" | "ready" | "error";
+
+export interface NativeModelInfo {
+  status: NativeModelStatus;
+  /** 0–1 while downloading. */
+  progress: number;
+  error?: string;
+  /** Seconds of audio produced per second of work (> 1 is faster than real time). */
+  speed?: number;
+  routing: "automatic" | "processor";
+}
+
+export interface NativeSnapshot {
+  bookId: string | null;
+  state: NativeState;
+  index: number;
+  voice?: string;
+  error?: string;
+  model?: NativeModelInfo;
+}
+
+export interface NativeStateEvent {
+  bookId: string | null;
+  state: NativeState;
+  index: number;
+  error?: string;
+}
+
+export interface NativeProgressEvent {
+  bookId: string;
+  index: number;
+  /** Seconds into the sentence being heard (at 1×). */
+  position: number;
+  /** Length of that sentence's speech in seconds (0 when unknown). */
+  duration: number;
+}
+
+export interface NativeOfflineInfo {
+  bookId: string;
+  done: number;
+  total: number;
+  running: boolean;
+  paused: boolean;
+  voice: string;
+}
+
+export interface NativeLoadBookOptions {
+  bookId: string;
+  texts: string[];
+  /** Pause after each sentence in ms at 1× (also marks paragraph ends for the lock-screen buttons). */
+  pausesMs: number[];
+  chapters: number[];
+  chapterTitles: string[];
+  title: string;
+  author?: string;
+  startIndex: number;
+  /** When the page last saved its place (epoch ms); the native side keeps its own if newer. */
+  startUpdatedAt: number;
+  voice: string;
+  rate: number;
+  volume: number;
+}
+
+export interface NarrateAudioPlugin {
+  loadBook(options: NativeLoadBookOptions): Promise<NativeSnapshot>;
+  unloadBook(): Promise<void>;
+  play(options?: { index?: number }): Promise<NativeSnapshot>;
+  pause(): Promise<NativeSnapshot>;
+  seek(options: { index: number; play?: boolean }): Promise<NativeSnapshot>;
+  setRate(options: { rate: number }): Promise<void>;
+  setVolume(options: { volume: number }): Promise<void>;
+  setVoice(options: { voice: string }): Promise<void>;
+  setRouting(options: { mode: "auto" | "cpu" }): Promise<void>;
+  prepareModel(): Promise<NativeModelInfo>;
+  modelStatus(): Promise<NativeModelInfo>;
+  saveBookOffline(options: { bookId: string }): Promise<NativeOfflineInfo>;
+  stopSaving(options: { bookId: string }): Promise<NativeOfflineInfo>;
+  offlineProgress(options: { bookId: string }): Promise<NativeOfflineInfo>;
+  deleteBook(options: { bookId: string }): Promise<void>;
+  speak(options: { text: string; voice: string; rate: number; volume: number }): Promise<{ completed: boolean }>;
+  stopSpeaking(): Promise<void>;
+  getState(): Promise<NativeSnapshot>;
+  diagnostics(): Promise<{ text: string }>;
+  addListener(event: "state", fn: (e: NativeStateEvent) => void): Promise<PluginListenerHandle>;
+  addListener(event: "progress", fn: (e: NativeProgressEvent) => void): Promise<PluginListenerHandle>;
+  addListener(event: "model", fn: (e: NativeModelInfo) => void): Promise<PluginListenerHandle>;
+  addListener(event: "offline", fn: (e: NativeOfflineInfo) => void): Promise<PluginListenerHandle>;
+}
+
+export const NarrateAudio = registerPlugin<NarrateAudioPlugin>("NarrateAudio");

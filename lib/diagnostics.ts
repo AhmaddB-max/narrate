@@ -98,6 +98,13 @@ export function registerDiagnosticsContext(name: string, read: () => unknown) {
   contexts.set(name, read);
 }
 
+const sections: Array<() => Promise<string>> = [];
+
+/** Add a whole block of text to the end of the report (e.g. the iPhone app's native log). */
+export function registerDiagnosticsSection(read: () => Promise<string>) {
+  sections.push(read);
+}
+
 export function clearDiagnostics() {
   state = { v: 1, events: [], synth: [] };
   flush();
@@ -175,6 +182,14 @@ export async function diagnosticsReport(): Promise<string> {
   lines.push(`Events (last ${s.events.length}, oldest first)`);
   for (const e of s.events) {
     lines.push(`  ${iso(e.t)}  ${e.k}${e.m ? `  ${e.m}` : ""}${e.d ? `  ${JSON.stringify(e.d)}` : ""}`);
+  }
+  for (const read of sections) {
+    try {
+      const text = await Promise.race([read(), new Promise<string>((_, reject) => setTimeout(() => reject(new Error("timed out")), 3000))]);
+      lines.push("", text);
+    } catch (e) {
+      lines.push("", `(A section couldn't be read: ${e instanceof Error ? e.message : String(e)})`);
+    }
   }
   return lines.join("\n");
 }

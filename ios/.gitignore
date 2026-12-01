@@ -1,0 +1,12 @@
+App/build
+App/Pods
+App/output
+DerivedData
+xcuserdata
+
+# Cordova plugins for Capacitor
+capacitor-cordova-ios-plugins
+
+# The built web app (App/App/public) and the generated App/App/capacitor.config.json and
+# App/App/config.xml are kept in the repository on purpose: the iPhone app is built
+# straight from Xcode, with no terminal step. Refresh them with `npm run build:ios`.

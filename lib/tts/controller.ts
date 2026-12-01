@@ -1,12 +1,15 @@
 "use client";
 
 import { flushDiagnostics, logDiag, registerDiagnosticsContext } from "@/lib/diagnostics";
+import { isNativeApp } from "@/lib/platform/native";
 import { usePlayerStore } from "@/lib/store/player-store";
 import { useSettingsStore } from "@/lib/store/settings-store";
 import { countWords, splitSentences } from "@/lib/text/sentences";
 import { nextBlockStart, prevBlockStart, WORDS_PER_MINUTE, type NarrationIndex } from "@/lib/text/narration";
 import { toast } from "sonner";
 import { applyDevicePreference, engineHealth, restartWorker, useKokoroStore } from "./kokoro/engine";
+import { DEFAULT_KOKORO_VOICE } from "./kokoro/voices";
+import { nativeNarration } from "./native/driver";
 import { getProvider } from "./registry";
 import type { ContinuousHandle, ContinuousSource, SpeechHandle, TTSProvider } from "./types";
 
@@ -27,6 +30,10 @@ import type { ContinuousHandle, ContinuousSource, SpeechHandle, TTSProvider } fr
  * escalating: nudge the audio, restart the voice worker, read the sentence
  * with the device voice, and on returning to the app resume from the saved
  * sentence. Every step is written to the diagnostics log.
+ *
+ * In the iPhone app the natural narrator is native: the whole book is handed
+ * to it (./native/driver.ts), it plays and recovers on its own, and the
+ * controller only sends commands and follows its events.
  */
 
 interface BookMetaForMedia {
@@ -73,6 +80,7 @@ class NarrationController {
   private ensureSettingsSubscription() {
     if (this.unsubscribeSettings) return;
     this.installLifecycleHandlers();
+    nativeNarration.bind({ isActive: () => this.native(), onError: (err) => this.handleNarratorError(err) });
     registerDiagnosticsContext("Player", () => {
       const p = usePlayerStore.getState();
       const s = useSettingsStore.getState();
@@ -80,6 +88,7 @@ class NarrationController {
         status: p.status,
         at: `${p.index}/${p.total}`,
         provider: s.provider,
+        native: isNativeApp(),
         fallback: this.narratorUnavailable,
         rate: s.rate,
         hidden: document.visibilityState === "hidden",
@@ -88,27 +97,63 @@ class NarrationController {
       };
     });
     this.unsubscribeSettings = useSettingsStore.subscribe((s, prev) => {
-      if (s.narratorDevice !== prev.narratorDevice) applyDevicePreference();
+      if (s.narratorDevice !== prev.narratorDevice) {
+        if (isNativeApp()) nativeNarration.setRouting(s.narratorDevice === "cpu" ? "cpu" : "auto");
+        else applyDevicePreference();
+      }
       const playing = usePlayerStore.getState().status === "playing" || usePlayerStore.getState().status === "loading";
       if (s.provider !== prev.provider || s.voices[s.provider] !== prev.voices[prev.provider]) {
         if (s.provider === "kokoro") this.narratorUnavailable = false;
         if (s.provider !== prev.provider) getProvider(prev.provider).dispose?.();
+        if (isNativeApp()) {
+          if (s.provider !== prev.provider) {
+            // Moving to or from the native narrator: hand the book over (or take it back).
+            if (prev.provider === "kokoro") nativeNarration.detach();
+            if (this.native()) this.attachNative();
+          } else if (this.native()) {
+            // Another narrator voice: the native side switches by itself, from the current sentence.
+            nativeNarration.setVoice(s.voices.kokoro ?? DEFAULT_KOKORO_VOICE);
+            return;
+          }
+        }
         if (playing) this.restartSoon(0);
         return;
       }
       if (s.rate !== prev.rate) {
-        const applied = this.handle?.setRate?.(s.rate) ?? false;
-        if (!applied && playing) this.restartSoon(350);
+        if (this.native()) nativeNarration.setRate(s.rate);
+        else {
+          const applied = this.handle?.setRate?.(s.rate) ?? false;
+          if (!applied && playing) this.restartSoon(350);
+        }
       }
       if (s.volume !== prev.volume || s.muted !== prev.muted) {
         // Device voices can't change volume mid-sentence; the next sentence picks it up.
-        this.handle?.setVolume?.(this.volume());
+        if (this.native()) nativeNarration.setVolume(this.volume());
+        else this.handle?.setVolume?.(this.volume());
       }
     });
   }
 
   /** Set when the on-device narrator can't load (e.g. its one-time download failed). */
   private narratorUnavailable = false;
+
+  /** The iPhone app's native narrator is the voice in use (it then owns playback). */
+  private native(): boolean {
+    return isNativeApp() && this.provider().id === "kokoro";
+  }
+
+  /** Tell the native side about the open book (it only loads it when the native narrator is in use). */
+  private attachNative(start?: number) {
+    const index = this.index;
+    const meta = this.meta;
+    const bookId = usePlayerStore.getState().bookId;
+    if (!isNativeApp() || !index || !meta || !bookId) return;
+    const src = this.sourceFor(index);
+    nativeNarration.setBook(
+      { id: bookId, index, meta, start: start ?? usePlayerStore.getState().index, pauseAfterMs: (i) => src.pauseAfterMs(i) },
+      this.native(),
+    );
+  }
 
   private provider(): TTSProvider {
     const id = useSettingsStore.getState().provider;
@@ -144,6 +189,7 @@ class NarrationController {
     });
     this.setupMediaSession();
     this.startWatchdog();
+    this.attachNative(start);
   }
 
   /** The reader registers how to save the reading position; called at moments a crash could follow. */
@@ -167,12 +213,14 @@ class NarrationController {
     this.halt();
     this.index = index;
     usePlayerStore.setState({ index: clamp(at, 0, Math.max(0, index.segments.length - 1)), total: index.segments.length });
+    this.attachNative(at);
     if (wasPlaying) this.play();
     else usePlayerStore.setState({ status: "paused" });
   }
 
   unload() {
     this.persist();
+    if (isNativeApp()) nativeNarration.detach();
     this.halt();
     this.stopAside();
     this.stopWatchdog();
@@ -197,6 +245,7 @@ class NarrationController {
   }
 
   pause() {
+    if (this.native()) nativeNarration.pause();
     this.session?.sync();
     this.halt();
     usePlayerStore.setState({ status: "paused", word: null });
@@ -220,7 +269,10 @@ class NarrationController {
     this.resetStall();
     usePlayerStore.setState({ index: clamp(target, 0, this.index.segments.length - 1), word: null });
     if (keepPlaying) this.speakCurrent();
-    else usePlayerStore.setState({ status: status === "idle" ? "idle" : "paused" });
+    else {
+      if (this.native()) nativeNarration.seek(usePlayerStore.getState().index, false);
+      usePlayerStore.setState({ status: status === "idle" ? "idle" : "paused" });
+    }
   }
 
   next() {
@@ -370,6 +422,11 @@ class NarrationController {
     usePlayerStore.setState({ status: usePlayerStore.getState().status === "playing" ? "playing" : "loading", error: null, word: null });
     this.updateMediaMetadata(seg.chapterIndex);
     this.lastProgressAt = performance.now();
+    if (this.native()) {
+      // The native side plays the book from here on, by itself.
+      nativeNarration.play(i);
+      return;
+    }
     if (provider.playContinuous) {
       this.startContinuous(provider, i, token);
       return;
@@ -478,7 +535,8 @@ class NarrationController {
 
   private checkStall() {
     const { status, aside } = usePlayerStore.getState();
-    if ((status !== "playing" && status !== "loading") || aside !== "idle" || !this.index) {
+    if ((status !== "playing" && status !== "loading") || aside !== "idle" || !this.index || this.native()) {
+      // (The native narrator watches over itself.)
       if (this.stall.level) this.resetStall();
       return;
     }
@@ -629,7 +687,7 @@ class NarrationController {
 
   private resumeIfStuck(reason: string) {
     const { status, aside } = usePlayerStore.getState();
-    if ((status !== "playing" && status !== "loading") || aside !== "idle" || !this.index) return;
+    if ((status !== "playing" && status !== "loading") || aside !== "idle" || !this.index || this.native()) return;
     const a = this.assess();
     if (!a) return;
     // Back in view and the playhead hasn't moved for a few seconds: start again from the saved sentence.
@@ -691,7 +749,8 @@ class NarrationController {
   // ── Media Session (lock screen, hardware media keys) ─────────────────────
 
   private setupMediaSession() {
-    if (typeof navigator === "undefined" || !("mediaSession" in navigator)) return;
+    // In the iPhone app the lock screen belongs to the native player.
+    if (typeof navigator === "undefined" || !("mediaSession" in navigator) || isNativeApp()) return;
     const ms = navigator.mediaSession;
     const safe = (action: MediaSessionAction, fn: () => void) => {
       try {
@@ -711,7 +770,7 @@ class NarrationController {
   private updateMediaMetadata(chapterIndex: number) {
     if (chapterIndex === this.lastMediaChapter || !this.meta) return;
     this.lastMediaChapter = chapterIndex;
-    if (typeof navigator === "undefined" || !("mediaSession" in navigator) || typeof MediaMetadata === "undefined") return;
+    if (typeof navigator === "undefined" || !("mediaSession" in navigator) || typeof MediaMetadata === "undefined" || isNativeApp()) return;
     navigator.mediaSession.metadata = new MediaMetadata({
       title: this.meta.chapterTitles[chapterIndex] ?? this.meta.title,
       artist: this.meta.author ?? "Narrate",
@@ -720,7 +779,7 @@ class NarrationController {
   }
 
   private updateMediaState() {
-    if (typeof navigator === "undefined" || !("mediaSession" in navigator)) return;
+    if (typeof navigator === "undefined" || !("mediaSession" in navigator) || isNativeApp()) return;
     const status = usePlayerStore.getState().status;
     navigator.mediaSession.playbackState = status === "playing" ? "playing" : status === "paused" ? "paused" : "none";
   }

@@ -1,0 +1,12 @@
+{
+  "name": "narrate-audio",
+  "version": "1.0.0",
+  "private": true,
+  "description": "Narrate's native voice and playback for the iPhone app (Capacitor plugin, Swift Package Manager).",
+  "license": "UNLICENSED",
+  "capacitor": {
+    "ios": {
+      "src": "ios"
+    }
+  }
+}

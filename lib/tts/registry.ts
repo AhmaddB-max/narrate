@@ -1,7 +1,9 @@
 "use client";
 
 import { ClaudeVoiceProvider } from "./claude-voice";
+import { isNativeApp } from "@/lib/platform/native";
 import { KokoroProvider } from "./kokoro/provider";
+import { NativeNarratorProvider } from "./native/provider";
 import { RemoteProvider } from "./remote";
 import type { ProviderId, TTSProvider } from "./types";
 import { WebSpeechProvider } from "./web-speech";
@@ -59,7 +61,9 @@ export function getProvider(id: ProviderId): TTSProvider {
         : id === "claude"
           ? new ClaudeVoiceProvider()
           : id === "kokoro"
-            ? new KokoroProvider()
+            ? isNativeApp()
+              ? new NativeNarratorProvider()
+              : new KokoroProvider()
           : new RemoteProvider(id, PROVIDERS.find((x) => x.id === id)!.label);
     instances.set(id, p);
   }

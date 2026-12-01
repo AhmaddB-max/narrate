@@ -1,0 +1,11 @@
+{
+  "appId": "com.arsamkhalilzad.narrate",
+  "appName": "Narrate",
+  "webDir": "dist-ios",
+  "backgroundColor": "#fafaf8",
+  "ios": {
+    "contentInset": "always",
+    "backgroundColor": "#fafaf8",
+    "allowsLinkPreview": false
+  }
+}
