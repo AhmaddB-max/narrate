@@ -9,13 +9,20 @@ import {
   EyeOffIcon,
   FilePenLineIcon,
   KeyboardIcon,
+  MonitorIcon,
+  MoonIcon,
+  MoreHorizontalIcon,
   PanelLeftIcon,
   Settings2Icon,
+  SpeechIcon,
+  SunIcon,
 } from "lucide-react";
+import { useTheme } from "next-themes";
 import { toast } from "sonner";
 import { SettingsDialog } from "@/components/settings/settings-dialog";
 import { ThemeToggle } from "@/components/theme-toggle";
 import { Button } from "@/components/ui/button";
+import { DropdownMenu, DropdownMenuContent, DropdownMenuItem, DropdownMenuSeparator, DropdownMenuTrigger } from "@/components/ui/dropdown-menu";
 import { Tooltip } from "@/components/ui/tooltip";
 import { useBook } from "@/hooks/use-book";
 import { useHydrated } from "@/hooks/use-hydrated";
@@ -32,8 +39,10 @@ import type { Bookmark } from "@/types/book";
 import { ChapterText } from "./chapter-text";
 import { ContentsPanel } from "./contents-panel";
 import { ExplanationPanel, type ExplainTarget } from "./explanation-panel";
+import { NowPlaying } from "./now-playing";
 import { OfflineButton } from "./offline-button";
 import { PlayerBar } from "./player-bar";
+import { PronunciationDialog } from "./pronunciation-dialog";
 import { SelectionToolbar } from "./selection-toolbar";
 import { ShortcutsDialog } from "./shortcuts-dialog";
 
@@ -65,6 +74,10 @@ export function ReaderView({ id }: { id: string }) {
   const [explainTarget, setExplainTarget] = useState<ExplainTarget | null>(null);
   const [explainStyle, setExplainStyle] = useState<ExplanationStyleId>(settings.defaultStyle);
   const [detached, setDetached] = useState(false);
+  const [nowPlayingOpen, setNowPlayingOpen] = useState(false);
+  /** The word being given a pronunciation fix ("" to type one), or null when the dialog is closed. */
+  const [fixWord, setFixWord] = useState<string | null>(null);
+  const { setTheme } = useTheme();
 
   const proseRef = useRef<HTMLDivElement>(null);
   const mainRef = useRef<HTMLElement>(null);
@@ -443,7 +456,7 @@ export function ReaderView({ id }: { id: string }) {
           <h1 className="truncate font-serif text-[15px] font-medium">{book.title}</h1>
         </div>
         <Tooltip label="Review extracted text">
-          <Button variant="quiet" size="icon" asChild>
+          <Button variant="quiet" size="icon" className="hidden sm:inline-flex" asChild>
             <a href={hrefFor({ name: "edit", id: id })} aria-label="Review extracted text">
               <FilePenLineIcon />
             </a>
@@ -460,7 +473,42 @@ export function ReaderView({ id }: { id: string }) {
             <Settings2Icon />
           </Button>
         </Tooltip>
-        <ThemeToggle />
+        <div className="hidden sm:block">
+          <ThemeToggle />
+        </div>
+        {/* On a phone the less frequent actions share one menu, so the title has room. */}
+        <DropdownMenu>
+          <DropdownMenuTrigger asChild>
+            <Button variant="quiet" size="icon" className="sm:hidden" aria-label="More">
+              <MoreHorizontalIcon />
+            </Button>
+          </DropdownMenuTrigger>
+          <DropdownMenuContent align="end" className="w-56">
+            <DropdownMenuItem asChild>
+              <a href={hrefFor({ name: "edit", id: id })}>
+                <FilePenLineIcon />
+                Review extracted text
+              </a>
+            </DropdownMenuItem>
+            <DropdownMenuItem onSelect={() => setFixWord("")}>
+              <SpeechIcon />
+              Fix a pronunciation
+            </DropdownMenuItem>
+            <DropdownMenuSeparator />
+            <DropdownMenuItem onSelect={() => setTheme("light")}>
+              <SunIcon />
+              Light
+            </DropdownMenuItem>
+            <DropdownMenuItem onSelect={() => setTheme("dark")}>
+              <MoonIcon />
+              Dark
+            </DropdownMenuItem>
+            <DropdownMenuItem onSelect={() => setTheme("system")}>
+              <MonitorIcon />
+              Match system
+            </DropdownMenuItem>
+          </DropdownMenuContent>
+        </DropdownMenu>
       </header>
 
       {/* Contents */}
@@ -593,7 +641,13 @@ export function ReaderView({ id }: { id: string }) {
         onCopy={() => {
           if (selection) void copyText(selection.text).then((ok) => (ok ? toast.success("Copied") : toast.error("Couldn't copy on this device")));
         }}
+        onFixPronunciation={(word) => {
+          window.getSelection()?.removeAllRanges();
+          setFixWord(word);
+        }}
       />
+
+      <PronunciationDialog key={fixWord ?? "closed"} word={fixWord ?? ""} open={fixWord !== null} onOpenChange={(o) => !o && setFixWord(null)} />
 
       <ExplanationPanel
         open={explainOpen}
@@ -612,6 +666,16 @@ export function ReaderView({ id }: { id: string }) {
         onOpenSettings={() => setSettingsOpen(true)}
         explanationAvailable={!!explainTarget && !explainOpen}
         onShowExplanation={() => setExplainOpen(true)}
+        onOpenNowPlaying={() => setNowPlayingOpen(true)}
+      />
+
+      <NowPlaying
+        open={nowPlayingOpen}
+        onOpenChange={setNowPlayingOpen}
+        book={book}
+        index={index}
+        bookmarkedHere={bookmarkSegments.has(playerIndex)}
+        onToggleBookmark={() => toggleBookmark(playerIndex)}
       />
 
       <SettingsDialog open={settingsOpen} onOpenChange={setSettingsOpen} />

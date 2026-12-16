@@ -4,7 +4,8 @@ import { create } from "zustand";
 import { logDiag, logSynth, registerDiagnosticsContext } from "@/lib/diagnostics";
 import { isWebKit } from "@/lib/platform/webkit";
 import { useSettingsStore } from "@/lib/store/settings-store";
-import { getClip, putClip } from "./clip-cache";
+import { getClip, putClip, putTiming } from "./clip-cache";
+import type { ClipTiming } from "../timing";
 
 /**
  * Main-thread side of the on-device narrator: starts the worker, downloads the
@@ -146,7 +147,7 @@ function startWorker(device: "webgpu" | "wasm", quiet = false) {
       | { type: "progress"; loaded: number; total: number }
       | { type: "ready"; device: "webgpu" | "wasm" }
       | { type: "init-error"; message: string }
-      | { type: "audio"; id: number; mp3: ArrayBuffer; duration: number; ms: number }
+      | { type: "audio"; id: number; mp3: ArrayBuffer; duration: number; ms: number; timing?: ClipTiming | null }
       | { type: "synth-error"; id: number; message: string };
     if (m.type === "progress") {
       if (quietStart) return;
@@ -189,8 +190,10 @@ function startWorker(device: "webgpu" | "wasm", quiet = false) {
           const secs = m.duration / Math.max(0.05, m.ms / 1000);
           const prev = useKokoroStore.getState().speed;
           useKokoroStore.setState({ speed: prev ? prev * 0.8 + secs * 0.2 : secs });
+          // Timings first, so whoever plays the clip finds them.
+          const stored = m.timing ? putTiming(job.key, m.timing) : Promise.resolve();
           void putClip(job.key, blob);
-          job.resolve(blob);
+          void stored.finally(() => job.resolve(blob));
           // Rest for about half as long as the chip just worked (between 0.15 and 1.5 s).
           if (currentDevice === "webgpu") restMs = Math.min(1500, Math.max(150, m.ms * 0.5));
         } else {

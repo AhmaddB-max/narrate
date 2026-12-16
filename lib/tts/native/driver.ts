@@ -6,6 +6,8 @@ import { usePlayerStore, type PlayerStatus } from "@/lib/store/player-store";
 import { useProgressStore } from "@/lib/store/progress-store";
 import { useSettingsStore } from "@/lib/store/settings-store";
 import type { NarrationIndex } from "@/lib/text/narration";
+import { nativeLexicon, type SpokenSentence } from "@/lib/text/pronounce";
+import { estimateWords, isClipTiming, wordAt, wordTimes, type WordTime } from "../timing";
 import { useKokoroStore } from "../kokoro/engine";
 import { useOfflineStore } from "../kokoro/offline";
 import { DEFAULT_KOKORO_VOICE } from "../kokoro/voices";
@@ -25,6 +27,10 @@ interface BookInfo {
   meta: { title: string; author?: string; chapterTitles: string[] };
   start: number;
   pauseAfterMs: (i: number) => number;
+  /** What the narrator reads for sentence i, and its words. */
+  sentence: (i: number) => SpokenSentence;
+  /** Changes when your pronunciations change (the book is sent again). */
+  version: number;
 }
 
 interface ControllerHooks {
@@ -36,11 +42,18 @@ interface ControllerHooks {
 class NativeNarration {
   private started = false;
   private book: BookInfo | null = null;
-  private attached: { id: string; index: NarrationIndex } | null = null;
+  private attached: { id: string; index: NarrationIndex; version: number } | null = null;
   private chain: Promise<unknown> = Promise.resolve();
   private hooks: ControllerHooks | null = null;
-  private wordStarts = new Map<number, number[]>();
+  /** Word times per sentence: real ones from the stored clip's durations, or an estimate until they arrive. */
+  private words = new Map<number, { times: WordTime[]; real: boolean }>();
+  private asked = new Set<number>();
   private lastState: string | null = null;
+  private lexiconSent: Promise<unknown> | null = null;
+  /** Last position report, to move the highlight smoothly between reports (they come 4–5 times a second). */
+  private last: { index: number; position: number; duration: number; at: number } | null = null;
+  private raf = 0;
+  private timingsUnavailable = false;
 
   /** Listen to the native side (once). Does nothing outside the app. */
   start() {
@@ -51,9 +64,24 @@ class NativeNarration {
     void NarrateAudio.addListener("model", (e) => this.onModel(e));
     void NarrateAudio.addListener("offline", (e) => this.onOffline(e));
     registerDiagnosticsSection(async () => (await NarrateAudio.diagnostics()).text);
+    this.sendLexicon();
     void NarrateAudio.modelStatus()
       .then((m) => this.onModel(m))
       .catch(() => {});
+  }
+
+  /**
+   * Give the native voice Narrate's pronunciation dictionary (once per launch;
+   * the native side also keeps it, so it applies before the page is awake):
+   * common inflected words FluidAudio would otherwise guess ("countries"), and
+   * the alternative readings of heteronyms ("we live" vs "a live show").
+   */
+  private sendLexicon() {
+    // Sent directly, not through the command queue: loadBook (queued) waits for it.
+    this.lexiconSent ??= nativeLexicon()
+      .then((entries) => NarrateAudio.setLexicon({ entries }))
+      .catch((err: unknown) => logDiag("error", `Native setLexicon: ${err instanceof Error ? err.message : String(err)}`));
+    return this.lexiconSent;
   }
 
   bind(hooks: ControllerHooks) {
@@ -81,16 +109,23 @@ class NativeNarration {
 
   private ensureAttached() {
     const b = this.book;
-    if (!b || (this.attached?.id === b.id && this.attached.index === b.index)) return;
-    this.attached = { id: b.id, index: b.index };
-    this.wordStarts.clear();
+    if (!b || (this.attached?.id === b.id && this.attached.index === b.index && this.attached.version === b.version)) return;
+    // Only your pronunciations changed: the same book with some sentences reworded. Keep playing from here.
+    const resume = this.attached?.id === b.id && this.attached.index === b.index && usePlayerStore.getState().status === "playing";
+    this.attached = { id: b.id, index: b.index, version: b.version };
+    this.words.clear();
+    this.asked.clear();
+    const lexicon = this.sendLexicon();
     void this.run("loadBook", async () => {
+      await lexicon; // the dictionary decides each sentence's stored-audio key, so it comes first
       const s = useSettingsStore.getState();
       const p = usePlayerStore.getState();
       const segs = b.index.segments;
+      const spoken = segs.map((_, i) => b.sentence(i));
       const snap = await NarrateAudio.loadBook({
         bookId: b.id,
-        texts: segs.map((x) => x.text),
+        texts: spoken.map((x) => x.spoken),
+        cacheKeys: spoken.map((x) => x.cacheKey),
         pausesMs: segs.map((_, i) => b.pauseAfterMs(i)),
         chapters: segs.map((x) => x.chapterIndex),
         chapterTitles: b.meta.chapterTitles,
@@ -104,6 +139,7 @@ class NativeNarration {
       });
       logDiag("native-load", undefined, { sentences: segs.length, at: snap.index, state: snap.state });
       this.applySnapshot(snap, true);
+      if (resume && snap.state !== "playing") this.applySnapshot(await NarrateAudio.play({ index: usePlayerStore.getState().index }));
     });
   }
 
@@ -112,7 +148,9 @@ class NativeNarration {
     if (!this.started) return;
     this.book = null;
     this.attached = null;
-    this.wordStarts.clear();
+    this.words.clear();
+    this.asked.clear();
+    this.stopFollowing();
     void this.run("unloadBook", () => NarrateAudio.unloadBook());
   }
 
@@ -142,6 +180,9 @@ class NativeNarration {
   }
 
   setVoice(voice: string) {
+    // Another voice has its own audio, so its own word timings.
+    this.words.clear();
+    this.asked.clear();
     void this.run("setVoice", () => NarrateAudio.setVoice({ voice }));
   }
 
@@ -220,24 +261,84 @@ class NativeNarration {
     const p = usePlayerStore.getState();
     const i = this.clamp(e.index);
     if (i !== p.index) usePlayerStore.setState({ index: i, word: null });
-    if (p.status !== "playing" || !useSettingsStore.getState().wordHighlight || !(e.duration > 0)) return;
-    const text = this.book?.index.segments[i]?.text;
-    if (!text) return;
-    // Estimate the word from how far into the sentence the audio is.
-    let starts = this.wordStarts.get(i);
-    if (!starts) {
-      starts = [];
-      for (const m of text.matchAll(/\S+/g)) starts.push(m.index ?? 0);
-      this.wordStarts.set(i, starts);
+    this.last = { index: i, position: e.position, duration: e.duration, at: performance.now() };
+    this.requestTimings(i, false);
+    this.requestTimings(i + 1, true);
+    this.showWord();
+    this.follow();
+  }
+
+  /**
+   * Ask the native side for a sentence's word timings (stored with its audio), once.
+   * `retry`: the sentence may not be generated yet, so a "none" answer is asked again
+   * later; for the sentence being heard "none" is final (audio stored before timings existed).
+   */
+  private requestTimings(i: number, retry: boolean) {
+    const b = this.book;
+    if (!b || i >= b.index.segments.length || this.asked.has(i) || this.timingsUnavailable) return;
+    this.asked.add(i);
+    const bookId = b.id;
+    // Not through the command queue: this is a quick read and must not wait behind a play/seek.
+    NarrateAudio.wordTimings({ bookId, index: i })
+      .then((r) => {
+        if (this.book?.id !== bookId || !r?.timing || !isClipTiming(r.timing)) {
+          if (retry) this.asked.delete(i); // perhaps not generated yet: ask again when it's heard
+          return;
+        }
+        const s = b.sentence(i);
+        const t = wordTimes(s.display, s.words, r.timing, 0);
+        if (t.real) this.words.set(i, t);
+      })
+      .catch(() => {
+        // An app build without word timings: stop asking, estimates are used.
+        this.timingsUnavailable = true;
+      });
+  }
+
+  private timesFor(i: number, duration: number): WordTime[] {
+    const known = this.words.get(i);
+    if (known?.real) return known.times;
+    if (known && known.times.length && Math.abs((known.times.at(-1)?.t1 ?? 0) - duration) < 0.5) return known.times;
+    const s = this.book?.sentence(i);
+    if (!s || !(duration > 0)) return [];
+    const times = estimateWords(s.display, s.words, duration, 0.06);
+    this.words.set(i, { times, real: false });
+    return times;
+  }
+
+  /** Light the word being said, from the last report moved on by the time since (at the playback speed). */
+  private showWord() {
+    const l = this.last;
+    const p = usePlayerStore.getState();
+    if (!l || p.status !== "playing" || !useSettingsStore.getState().wordHighlight || !(l.duration > 0) || l.index !== p.index) return;
+    const rate = useSettingsStore.getState().rate;
+    const t = Math.min(l.duration, l.position + ((performance.now() - l.at) / 1000) * rate);
+    const times = this.timesFor(l.index, l.duration);
+    const w = wordAt(times, t);
+    const word = p.word;
+    if (w < 0) {
+      if (word) usePlayerStore.setState({ word: null });
+      return;
     }
-    if (!starts.length) return;
-    const approx = Math.min(1, Math.max(0, e.position / e.duration)) * text.length;
-    let w = 0;
-    for (let k = 0; k < starts.length; k++) if (starts[k] <= approx) w = k;
-    const start = starts[w];
-    const end = Math.max(start + 1, (starts[w + 1] ?? text.length + 1) - 1);
-    const word = usePlayerStore.getState().word;
+    const start = times[w].start;
+    const end = times[w].end;
     if (!word || word[0] !== start || word[1] !== end) usePlayerStore.setState({ word: [start, end] });
+  }
+
+  private follow() {
+    if (this.raf || typeof requestAnimationFrame === "undefined") return;
+    const step = () => {
+      this.raf = 0;
+      if (usePlayerStore.getState().status !== "playing" || document.visibilityState === "hidden") return;
+      this.showWord();
+      this.raf = requestAnimationFrame(step);
+    };
+    this.raf = requestAnimationFrame(step);
+  }
+
+  private stopFollowing() {
+    if (this.raf) cancelAnimationFrame(this.raf);
+    this.raf = 0;
   }
 
   private onModel(m: NativeModelInfo) {

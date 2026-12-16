@@ -74,7 +74,21 @@ const BACK_MATTER =
 const APPENDIX = /^appendi(?:x|ces)\b/i;
 const REFERENCE_LIKE =
   /^(?:\[\d+\]\s*|\d{1,3}\.\s*)?\p{Lu}[\p{L}'’\-]+,\s*(?:\p{Lu}\.|\p{Lu}[\p{L}]+).{0,240}?(?:\(?(?:1[5-9]|20)\d\d[a-z]?\)?)/u;
-const HYPHEN_KEEP = /(?:^|\s)(?:self|well|non|co|ex|cross|half|long|high|low|all|anti|pre|post|semi|multi|over|under|inter|intra|so|re)-$/i;
+const HYPHEN_KEEP = /(?:^|\s)(?:self|well|non|co|ex|cross|half|long|high|low|all|anti|pre|post|semi|multi|over|under|inter|intra|so|re)[-\u2010\u2011]$/i;
+
+/**
+ * How a line continues from the previous one. A word broken at the end of a
+ * line is joined back ("coun-" + "try" → "country"), whichever hyphen the PDF
+ * used: "-", the Unicode hyphens U+2010/U+2011, or a soft hyphen (U+00AD, which
+ * is always a line-break hyphen). Joining with a space instead left "coun try",
+ * which every voice reads as two words ("cown try").
+ */
+export function joinAcrossLine(prevText: string, next: string): "dehyphenate" | "space" | "none" {
+  if (/\p{L}\u00AD$/u.test(prevText) && /^\p{L}/u.test(next)) return "dehyphenate";
+  if (/\p{L}[-\u2010\u2011]$/u.test(prevText) && /^\p{Ll}/u.test(next) && !HYPHEN_KEEP.test(prevText)) return "dehyphenate";
+  if (/[—–\-\u2010\u2011]$/.test(prevText)) return "none";
+  return "space";
+}
 
 // ── Small helpers ───────────────────────────────────────────────────────────
 
@@ -575,10 +589,11 @@ function buildBlocks(
       return;
     }
     const prevText = para.parts[para.parts.length - 1];
-    if (/\p{L}-$/u.test(prevText) && /^\p{Ll}/u.test(text) && !HYPHEN_KEEP.test(prevText)) {
+    const join = joinAcrossLine(prevText, text);
+    if (join === "dehyphenate") {
       para.parts[para.parts.length - 1] = prevText.slice(0, -1);
       report.hyphenationsJoined++;
-    } else if (!/[—–-]$/.test(prevText)) {
+    } else if (join === "space") {
       para.parts.push(" ");
     }
     para.parts.push(text);

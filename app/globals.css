@@ -13,10 +13,15 @@
  * Narrate design tokens
  * ─────────────────────
  * Paper and fountain-pen ink: a near-white page, blue-black ink, a Prussian
- * blue for actions, and a marigold highlighter wash for the spoken sentence —
- * the one bold element in the interface. Night mode keeps the blue cast.
- * Literata (designed for long-form screen reading) sets book text; Inter sets
- * the interface.
+ * blue for actions, and a marigold highlighter wash for the spoken sentence.
+ * Night mode keeps the blue cast. Literata (designed for long-form screen
+ * reading) sets book text and titles; Inter sets the interface.
+ *
+ * The one bold element is the reading itself: a highlighter and a pen. The
+ * sentence being read is washed in marigold as it begins; the word being said
+ * is underlined in ink, stepping along the line in time with the voice (timed
+ * from the voice model's own phoneme durations). The same pairing, large, is
+ * the centre of the "now playing" view. Everything else stays quiet.
  */
 
 @theme inline {
@@ -75,7 +80,9 @@
   --ring: #24477a;
   --highlight: rgb(242 201 76 / 0.45);
   --highlight-strong: #c99a16;
-  --word: rgb(36 71 122 / 0.14);
+  --word: rgb(36 71 122 / 0.12);
+  /* The pen that underlines the word being said. */
+  --pen: #24477a;
   --shadow-float: 0 1px 2px rgb(27 34 51 / 0.06), 0 8px 28px -6px rgb(27 34 51 / 0.16);
 }
 
@@ -101,7 +108,8 @@
   --ring: #9db8ea;
   --highlight: rgb(242 201 76 / 0.2);
   --highlight-strong: #e9c75a;
-  --word: rgb(157 184 234 / 0.2);
+  --word: rgb(157 184 234 / 0.16);
+  --pen: #b7cdf2;
   --shadow-float: 0 1px 2px rgb(0 0 0 / 0.3), 0 10px 32px -8px rgb(0 0 0 / 0.6);
 }
 
@@ -167,8 +175,51 @@
   text-decoration: underline dotted color-mix(in oklab, var(--primary) 55%, transparent);
   text-underline-offset: 0.3em;
 }
+/* The word being said: a light ink tint and an ink underline (no layout change, so no reflow or flicker). */
 ::highlight(narrate-word) {
   background-color: var(--word);
+  text-decoration-line: underline;
+  text-decoration-color: var(--pen);
+  text-decoration-thickness: 0.1em;
+  text-underline-offset: 0.24em;
+  text-decoration-skip-ink: none;
+}
+
+/* ── Now playing ─────────────────────────────────────────────────────────── */
+
+.now-line {
+  font-family: var(--font-serif);
+  font-size: 1.42rem;
+  line-height: 1.55;
+  font-optical-sizing: auto;
+  text-wrap: pretty;
+  color: color-mix(in oklab, var(--foreground) 88%, transparent);
+}
+.now-word {
+  border-radius: 3px;
+  background: var(--highlight);
+  color: var(--foreground);
+  text-decoration: underline 0.09em var(--pen);
+  text-underline-offset: 0.24em;
+  text-decoration-skip-ink: none;
+  box-decoration-break: clone;
+  -webkit-box-decoration-break: clone;
+}
+.now-btn {
+  display: flex;
+  width: 3rem;
+  height: 3rem;
+  align-items: center;
+  justify-content: center;
+  border-radius: 9999px;
+  color: var(--foreground);
+  transition: background-color 150ms;
+}
+.now-btn:hover {
+  background: var(--accent);
+}
+.now-btn:active {
+  transform: scale(0.95);
 }
 
 @media (prefers-reduced-motion: reduce) {

@@ -64,17 +64,30 @@ enum TextTools {
     /// The model pads each clip with silence; trim most of it so sentences flow
     /// (the player adds its own pauses). Same thresholds as the web version.
     static func trimSilence(_ samples: [Float], sampleRate: Int) -> [Float] {
-        guard !samples.isEmpty else { return samples }
+        guard let range = speechRange(samples, sampleRate: sampleRate) else { return [] }
+        return Array(samples[range])
+    }
+
+    /// The part of a clip `trimSilence` keeps (nil when it's all silence). The start is
+    /// needed to place word timings in the trimmed clip.
+    static func speechRange(_ samples: [Float], sampleRate: Int) -> Range<Int>? {
+        guard !samples.isEmpty else { return nil }
         let threshold: Float = 0.006
         let keep = Int(Double(sampleRate) * 0.06)
         var start = 0
         while start < samples.count && abs(samples[start]) < threshold { start += 1 }
-        if start >= samples.count { return [] }
+        if start >= samples.count { return nil }
         var end = samples.count - 1
         while end > start && abs(samples[end]) < threshold { end -= 1 }
         let lo = max(0, start - keep)
         let hi = min(samples.count, end + keep * 2)
-        return Array(samples[lo..<hi])
+        return lo < hi ? lo..<hi : nil
+    }
+
+    /// Name of a sentence's stored audio: its text, plus an extra key when a pronunciation
+    /// fix changes how it sounds without changing the text (so older audio is made again).
+    static func clipHash(_ text: String, cacheKey: String) -> String {
+        cacheKey.isEmpty ? hash(text) : hash(text + "\u{1}" + cacheKey)
     }
 
     /// First sentence of the paragraph that contains `index`. A paragraph starts at

@@ -19,6 +19,7 @@ import { RATE_MAX, RATE_MIN, useSettingsStore, type NarratorDevice, type ReaderW
 import { PROVIDERS } from "@/lib/tts/registry";
 import type { ProviderId } from "@/lib/tts/types";
 import { cn, copyText } from "@/lib/utils";
+import { PronunciationDialog, PronunciationList } from "@/components/reader/pronunciation-dialog";
 import { NarratorStatus } from "./narrator-status";
 import { VoiceSelect } from "./voice-select";
 
@@ -66,6 +67,7 @@ export function SettingsDialog({ open, onOpenChange, initialTab = "voice" }: { o
     id === "web-speech" || id === "kokoro" || Boolean(config?.tts[id as "openai" | "elevenlabs" | "claude"]);
   const engines = PROVIDERS.filter((p) => p.where.includes(config?.env ?? "static"));
   const native = isNativeApp();
+  const [fix, setFix] = useState<string | null>(null);
 
   return (
     <Dialog open={open} onOpenChange={onOpenChange}>
@@ -168,6 +170,12 @@ export function SettingsDialog({ open, onOpenChange, initialTab = "voice" }: { o
             </Row>
             <Row label="Volume" hint={`${Math.round(s.volume * 100)}%`}>
               <Slider min={0} max={1} step={0.05} value={[s.volume]} onValueChange={([v]) => s.set({ volume: v, muted: false })} thumbLabel="Volume" />
+            </Row>
+            <Row label="Pronunciation" hint="Words the narrator should say differently. Used in every book.">
+              <PronunciationList onEdit={(w) => setFix(w)} />
+              <Button size="sm" variant="outline" className="mt-2" onClick={() => setFix("")}>
+                Add a word
+              </Button>
             </Row>
             <Row label="Diagnostics" hint="If narration ever stops by itself, copy this and send it to us. It stays on this device otherwise.">
               <CopyDiagnosticsButton />
@@ -278,6 +286,7 @@ export function SettingsDialog({ open, onOpenChange, initialTab = "voice" }: { o
           </TabsContent>
         </Tabs>
       </DialogContent>
+      <PronunciationDialog key={fix ?? "closed"} word={fix ?? ""} open={fix !== null} onOpenChange={(o) => !o && setFix(null)} />
     </Dialog>
   );
 }

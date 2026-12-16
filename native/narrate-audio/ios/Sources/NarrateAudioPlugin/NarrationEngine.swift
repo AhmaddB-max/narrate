@@ -176,6 +176,8 @@ final class NarrationEngine {
     struct LoadRequest {
         let bookId: String
         let texts: [String]
+        /// Extra key per sentence for its stored audio ("" for none), see TextTools.clipHash.
+        let cacheKeys: [String]
         let pauses: [Int]
         let chapters: [Int]
         let chapterTitles: [String]
@@ -190,7 +192,9 @@ final class NarrationEngine {
     }
 
     func load(_ r: LoadRequest) -> [String: Any] {
-        let hashes = r.texts.map(TextTools.hash)
+        let hashes = r.texts.indices.map { i in
+            TextTools.clipHash(r.texts[i], cacheKey: i < r.cacheKeys.count ? r.cacheKeys[i] : "")
+        }
         let signature = TextTools.hash(hashes.joined(separator: "|"))
         setRateValue(r.rate)
         setVolumeValue(r.volume)
@@ -602,7 +606,9 @@ final class NarrationEngine {
         defer { inFlight = nil }
         let store = self.store
         do {
-            let samples = try await model.synthesize(text: job.text, voice: job.voice, processorOnly: !appActive && backgroundOnProcessor)
+            let clip = try await model.synthesize(text: job.text, voice: job.voice, processorOnly: !appActive && backgroundOnProcessor)
+            let samples = clip.samples
+            let timing = clip.timing
             guard book?.id == job.bookId, voice == job.voice else { return }
             if samples.isEmpty {
                 failed.insert(job.hash)
@@ -610,6 +616,8 @@ final class NarrationEngine {
             } else {
                 let (bookId, voice, hash) = (job.bookId, job.voice, job.hash)
                 _ = try await Task.detached(priority: .userInitiated) {
+                    // Timings first: once the audio exists, the page may ask for them.
+                    if let timing { store.writeTiming(timing, book: bookId, voice: voice, hash: hash) }
                     try store.write(samples: samples, book: bookId, voice: voice, hash: hash)
                 }.value
                 guard book?.id == job.bookId, self.voice == job.voice else { return }
@@ -742,6 +750,19 @@ final class NarrationEngine {
         setAutosavePaused(id, false)
     }
 
+    // MARK: - Word timings
+
+    /// The word timing data stored with a sentence's audio (Kokoro's phoneme durations, see
+    /// VoiceModel.Synthesized), for the page's word-by-word highlight. Null until generated,
+    /// and for audio made before timings were stored.
+    func wordTimings(bookId: String, index: Int) -> [String: Any] {
+        guard let b = book, b.id == bookId, index >= 0, index < b.count,
+            let data = store.timing(book: b.id, voice: voice, hash: b.hashes[index]),
+            let json = try? JSONSerialization.jsonObject(with: data) as? [String: Any]
+        else { return ["timing": NSNull()] }
+        return ["timing": json]
+    }
+
     // MARK: - One-off texts (voice samples, explanations read aloud)
 
     func speak(text: String, voice v: String, completion: @escaping (Bool, String?) -> Void) {
@@ -751,7 +772,7 @@ final class NarrationEngine {
         asideTask = Task { @MainActor [weak self] in
             guard let self else { return }
             do {
-                let samples = try await self.model.synthesize(text: text, voice: chosen)
+                let samples = try await self.model.synthesize(text: text, voice: chosen).samples
                 if Task.isCancelled { return }
                 self.activateSession()
                 try self.player.startEngine()

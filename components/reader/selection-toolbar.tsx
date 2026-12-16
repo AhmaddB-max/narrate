@@ -1,6 +1,6 @@
 "use client";
 
-import { BookmarkPlusIcon, ChevronDownIcon, CopyIcon, PlayIcon } from "lucide-react";
+import { BookmarkPlusIcon, ChevronDownIcon, CopyIcon, PlayIcon, SpeechIcon } from "lucide-react";
 import { AnimatePresence, motion } from "motion/react";
 import { Button } from "@/components/ui/button";
 import {
@@ -24,6 +24,7 @@ export function SelectionToolbar({
   onPlayFrom,
   onBookmark,
   onCopy,
+  onFixPronunciation,
 }: {
   selection: TextSelectionInfo | null;
   defaultStyle: ExplanationStyleId;
@@ -31,6 +32,8 @@ export function SelectionToolbar({
   onPlayFrom: (segment: number) => void;
   onBookmark: (segment: number) => void;
   onCopy: () => void;
+  /** Offered when a single word is selected. */
+  onFixPronunciation: (word: string) => void;
 }) {
   const style = getStyle(defaultStyle);
   const DefaultIcon = STYLE_ICONS[style.id];
@@ -102,6 +105,13 @@ export function SelectionToolbar({
                 </Button>
               </Tooltip>
             </>
+          )}
+          {/^[\p{L}\p{N}'’-]{1,40}$/u.test(selection.text.replace(/^[^\p{L}\p{N}]+|[^\p{L}\p{N}]+$/gu, "")) && (
+            <Tooltip label="Fix pronunciation">
+              <Button variant="quiet" size="icon-sm" aria-label="Fix pronunciation" onClick={() => onFixPronunciation(selection.text)}>
+                <SpeechIcon />
+              </Button>
+            </Tooltip>
           )}
           <Tooltip label="Copy">
             <Button variant="quiet" size="icon-sm" aria-label="Copy selection" onClick={onCopy}>

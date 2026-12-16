@@ -40,6 +40,7 @@ export function PlayerBar({
   onOpenSettings,
   explanationAvailable,
   onShowExplanation,
+  onOpenNowPlaying,
 }: {
   book: Book;
   index: NarrationIndex;
@@ -48,6 +49,7 @@ export function PlayerBar({
   onOpenSettings: () => void;
   explanationAvailable: boolean;
   onShowExplanation: () => void;
+  onOpenNowPlaying: () => void;
 }) {
   const status = usePlayerStore((s) => s.status);
   const current = usePlayerStore((s) => s.index);
@@ -85,26 +87,30 @@ export function PlayerBar({
 
   return (
     <div
-      className="fixed inset-x-0 bottom-0 z-30 border-t bg-card/92 backdrop-blur-xl supports-[backdrop-filter]:bg-card/80"
+      className="fixed inset-x-0 bottom-0 z-30 border-t bg-card/92 pb-[env(safe-area-inset-bottom)] backdrop-blur-xl supports-[backdrop-filter]:bg-card/80"
       role="region"
       aria-label="Narration controls"
     >
       <Scrubber book={book} index={index} current={current} />
-      <div className="mx-auto grid h-[72px] max-w-[1400px] grid-cols-[1fr_auto_1fr] items-center gap-3 px-3 sm:px-5">
-        {/* Now playing */}
-        <div className="flex min-w-0 items-center gap-3">
-          <BookCover title={book.title} seed={book.id} size="xs" className="hidden w-8 shrink-0 sm:flex" />
-          <div className="min-w-0">
-            <p className="truncate text-[13px] font-medium">{chapter?.title ?? book.title}</p>
-            <p className="truncate text-xs text-muted-foreground tabular-nums">
+      <div className="mx-auto grid h-[72px] max-w-[1400px] grid-cols-[1fr_auto] items-center gap-2 px-3 sm:grid-cols-[1fr_auto_1fr] sm:gap-3 sm:px-5">
+        {/* Now playing: opens the full player */}
+        <button
+          onClick={onOpenNowPlaying}
+          aria-label="Open now playing"
+          className="-mx-1.5 flex min-w-0 items-center gap-3 rounded-lg px-1.5 py-1 text-left transition-colors hover:bg-accent/70 focus-visible:outline-2 focus-visible:outline-ring"
+        >
+          <BookCover title={book.title} seed={book.id} size="xs" className="w-8 shrink-0" />
+          <span className="min-w-0">
+            <span className="block truncate font-serif text-[14px] leading-snug font-medium">{chapter?.title ?? book.title}</span>
+            <span className="block truncate text-xs text-muted-foreground tabular-nums">
               {preparing ?? (status === "ended" ? "Finished" : `${formatDuration(chapterMinutesLeft)} left in chapter`)}
               {!preparing && <span className="hidden lg:inline">, {formatDuration(minutesLeft)} in book</span>}
-            </p>
-          </div>
-        </div>
+            </span>
+          </span>
+        </button>
 
         {/* Transport */}
-        <div className="flex items-center gap-0.5 sm:gap-1">
+        <div className="flex items-center gap-0 sm:gap-1">
           <Tooltip label="Previous paragraph" shortcut="⇧←">
             <Button variant="quiet" size="icon" className="hidden sm:inline-flex" onClick={() => narrator.prevParagraph()} aria-label="Previous paragraph">
               <SkipBackIcon />
@@ -119,7 +125,7 @@ export function PlayerBar({
             <button
               onClick={() => narrator.toggle()}
               aria-label={playing ? "Pause" : status === "ended" ? "Listen again from the start" : "Play"}
-              className="mx-1 flex size-12 items-center justify-center rounded-full bg-primary text-primary-foreground shadow-sm transition-transform hover:scale-[1.04] active:scale-95 focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-ring"
+              className="mx-1 flex size-[3.25rem] items-center justify-center rounded-full bg-primary text-primary-foreground shadow-sm transition-transform hover:scale-[1.04] active:scale-95 focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-ring sm:size-12"
             >
               {status === "loading" ? (
                 <LoaderCircleIcon className="size-5 animate-spin" />
@@ -144,8 +150,8 @@ export function PlayerBar({
           </Tooltip>
         </div>
 
-        {/* Secondary controls */}
-        <div className="flex items-center justify-end gap-0.5">
+        {/* Secondary controls (on a phone they're in the full player) */}
+        <div className="hidden items-center justify-end gap-0.5 sm:flex">
           <Popover>
             <Tooltip label="Speed" shortcut="[ ]">
               <PopoverTrigger asChild>

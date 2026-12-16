@@ -1,6 +1,7 @@
 "use client";
 
 import { registerPlugin, type PluginListenerHandle } from "@capacitor/core";
+import type { ClipTiming } from "../timing";
 
 /**
  * The web side of the native narrator in the iPhone app. The Swift side is
@@ -57,7 +58,10 @@ export interface NativeOfflineInfo {
 
 export interface NativeLoadBookOptions {
   bookId: string;
+  /** What the narrator reads for each sentence (pronunciation fixes applied). */
   texts: string[];
+  /** Extra key per sentence for its stored audio ("" for none): changes when a dictionary fix changes how it sounds. */
+  cacheKeys?: string[];
   /** Pause after each sentence in ms at 1× (also marks paragraph ends for the lock-screen buttons). */
   pausesMs: number[];
   chapters: number[];
@@ -91,6 +95,10 @@ export interface NarrateAudioPlugin {
   speak(options: { text: string; voice: string; rate: number; volume: number }): Promise<{ completed: boolean }>;
   stopSpeaking(): Promise<void>;
   getState(): Promise<NativeSnapshot>;
+  /** Install Narrate's pronunciation dictionary (word → Misaki phonemes) in the voice's text frontend. */
+  setLexicon(options: { entries: Record<string, string> }): Promise<void>;
+  /** The word timings stored with a sentence's audio (Kokoro's phoneme durations); null until it's generated. */
+  wordTimings(options: { bookId: string; index: number }): Promise<{ timing: ClipTiming | null }>;
   diagnostics(): Promise<{ text: string }>;
   addListener(event: "state", fn: (e: NativeStateEvent) => void): Promise<PluginListenerHandle>;
   addListener(event: "progress", fn: (e: NativeProgressEvent) => void): Promise<PluginListenerHandle>;

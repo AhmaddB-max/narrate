@@ -3,7 +3,8 @@
 import { logDiag } from "@/lib/diagnostics";
 import { sharedAudio } from "../audio-element";
 import type { ContinuousCallbacks, ContinuousHandle, ContinuousHealth, ContinuousSource, SpeakOptions } from "../types";
-import { clipKey, deleteClip } from "./clip-cache";
+import { estimateWords, wordAt, wordTimes, type ClipTiming, type WordTime } from "../timing";
+import { clipKey, deleteClip, getTiming } from "./clip-cache";
 import { PRIORITY, promote, synthesize } from "./engine";
 import { parseMp3, silence, type Mp3Clip } from "./mp3";
 
@@ -30,17 +31,22 @@ const READ_AHEAD_SECS = { visible: 200, hidden: 900 } as const;
 const MAX_OUTSTANDING = 3;
 /** Rough speaking rate for planning sentences not generated yet. */
 const CHARS_PER_SEC = 14;
+/** MP3 encoder + decoder delay before a clip's first sample (lamejs, 24 kHz): 1105 samples. */
+const MP3_DELAY_S = 1105 / 24000;
 /** Format of the narrator's clips (MPEG-2 Layer III, 64 kbps, 24 kHz, mono): used for the placeholder silence. */
 const KOKORO_HEADER = new Uint8Array([0xff, 0xf3, 0x84, 0xc4]);
 
 // ── Clips in memory ─────────────────────────────────────────────────────────
 
+/** A clip with its word timings (Kokoro's phoneme durations), when it has them. */
+type TimedClip = Mp3Clip & { timing: ClipTiming | null };
+
 /** Decoded-and-measured clips near the playhead, least recently used dropped first. */
 class ClipMemory {
-  private map = new Map<string, Mp3Clip>();
+  private map = new Map<string, TimedClip>();
   private bytes = 0;
   constructor(private budget: number) {}
-  get(key: string): Mp3Clip | undefined {
+  get(key: string): TimedClip | undefined {
     const v = this.map.get(key);
     if (v) {
       this.map.delete(key);
@@ -48,7 +54,7 @@ class ClipMemory {
     }
     return v;
   }
-  set(key: string, clip: Mp3Clip) {
+  set(key: string, clip: TimedClip) {
     const old = this.map.get(key);
     if (old) {
       this.bytes -= old.frames.byteLength;
@@ -66,12 +72,12 @@ class ClipMemory {
 
 // About 50 minutes of narration at 64 kbps.
 const memory = new ClipMemory(24 * 1024 * 1024);
-const loading = new Map<string, Promise<Mp3Clip>>();
+const loading = new Map<string, Promise<TimedClip>>();
 
-async function fetchClip(key: string, text: string, voice: string, priority: number, retry = true): Promise<Mp3Clip> {
+async function fetchClip(key: string, text: string, voice: string, priority: number, retry = true): Promise<TimedClip> {
   const blob = await synthesize(key, text, voice, priority);
   const clip = parseMp3(new Uint8Array(await blob.arrayBuffer()));
-  if (clip) return clip;
+  if (clip) return { ...clip, timing: await getTiming(key) };
   logDiag("error", "A stored sentence was damaged; making it again", { chars: text.length });
   await deleteClip(key);
   if (!retry) throw new Error("This sentence's audio couldn't be read.");
@@ -79,7 +85,7 @@ async function fetchClip(key: string, text: string, voice: string, priority: num
 }
 
 /** Get a sentence's clip into memory (from storage, or generated). */
-export function loadClip(key: string, text: string, voice: string, priority: number): Promise<Mp3Clip> {
+export function loadClip(key: string, text: string, voice: string, priority: number): Promise<TimedClip> {
   const hit = memory.get(key);
   if (hit) return Promise.resolve(hit);
   const existing = loading.get(key);
@@ -123,7 +129,9 @@ interface Entry {
   start: number;
   end: number;
   next: number;
-  wordStarts: number[] | null;
+  timing: ClipTiming | null;
+  /** Each word's time in the clip (filled in when the sentence is first heard). */
+  words: WordTime[] | null;
 }
 
 interface Chunk {
@@ -151,6 +159,8 @@ export class ContinuousSession implements ContinuousHandle {
   private hasPlayed = false;
   private bridging = false;
   private wordShown = -1;
+  /** Animation frame that follows the playhead between `timeupdate` events (4 per second is too coarse for words). */
+  private raf = 0;
   private ignorePauseUntil = 0;
   private errors = 0;
   private readonly outstanding = new Set<number>();
@@ -183,6 +193,7 @@ export class ContinuousSession implements ContinuousHandle {
   stop() {
     if (this.mode === "stopped") return;
     this.mode = "stopped";
+    this.stopFollowing();
     this.detach();
     this.audio.pause();
     this.audio.loop = false;
@@ -300,7 +311,7 @@ export class ContinuousSession implements ContinuousHandle {
         parts.push(s.bytes as BlobPart);
         t += s.seconds;
       }
-      entries.push({ index: i, start, end, next: t, wordStarts: null });
+      entries.push({ index: i, start, end, next: t, timing: clip.timing, words: null });
     }
     return entries.length ? { chunk: { entries, duration: t }, parts } : null;
   }
@@ -331,9 +342,46 @@ export class ContinuousSession implements ContinuousHandle {
       this.cb.onSegment(first);
     }
     this.wordShown = -1;
+    this.follow();
+  }
+
+  /** Follow the playhead every frame while the page is visible, so each word lights up as it's said. */
+  private follow() {
+    if (this.raf || typeof requestAnimationFrame === "undefined") return;
+    const step = () => {
+      this.raf = 0;
+      if (this.mode !== "playing" || this.hidden()) return;
+      this.onTime();
+      this.raf = requestAnimationFrame(step);
+    };
+    this.raf = requestAnimationFrame(step);
+  }
+
+  private stopFollowing() {
+    if (this.raf) cancelAnimationFrame(this.raf);
+    this.raf = 0;
+  }
+
+  /** Word times for a sentence: from Kokoro's durations when the clip has them, else estimated. */
+  private wordsFor(e: Entry): WordTime[] {
+    if (e.words) return e.words;
+    const sentence = this.src.sentence?.(e.index);
+    const display = sentence?.display ?? this.src.text(e.index);
+    const words =
+      sentence?.words ??
+      Array.from(display.matchAll(/\S+/g), (m) => ({ start: m.index ?? 0, end: (m.index ?? 0) + m[0].length, spoken: m[0] }));
+    const speech = Math.max(0.05, e.end - e.start - MP3_DELAY_S);
+    if (e.timing) {
+      // Timings are measured from the start of the stored clip (the MP3 delay is already in them).
+      e.words = wordTimes(display, words, e.timing, speech).times;
+    } else {
+      e.words = estimateWords(display, words, speech, 0.06).map((w) => ({ ...w, t0: w.t0 + MP3_DELAY_S, t1: w.t1 + MP3_DELAY_S }));
+    }
+    return e.words;
   }
 
   private wait() {
+    this.stopFollowing();
     if (this.mode !== "waiting") {
       if (this.hasPlayed) logDiag("underrun", "Ran out of prepared narration", { at: this.cursor });
       this.mode = "waiting";
@@ -465,23 +513,12 @@ export class ContinuousSession implements ContinuousHandle {
       }
       return;
     }
-    const text = this.src.text(e.index);
-    if (!e.wordStarts) {
-      e.wordStarts = [];
-      const starts = e.wordStarts;
-      text.replace(/\S+/g, (m, offset: number) => {
-        starts.push(offset);
-        return m;
-      });
-    }
-    const approx = ((t - e.start) / Math.max(0.05, e.end - e.start)) * text.length;
-    let w = 0;
-    for (let i = 0; i < e.wordStarts.length; i++) if (e.wordStarts[i] <= approx) w = i;
-    if (w === this.wordShown) return;
+    const times = this.wordsFor(e);
+    const w = wordAt(times, t - e.start);
+    if (w < 0 || w === this.wordShown) return;
     this.wordShown = w;
-    const start = e.wordStarts[w] ?? 0;
-    const end = (e.wordStarts[w + 1] ?? text.length) - 1;
-    this.cb.onBoundary(e.index, start, Math.max(1, end - start));
+    const word = times[w];
+    this.cb.onBoundary(e.index, word.start, Math.max(1, word.end - word.start));
   };
 
   private onEnded = () => {
@@ -494,6 +531,7 @@ export class ContinuousSession implements ContinuousHandle {
 
   private onPlayingEvent = () => {
     if (this.mode !== "playing") return;
+    this.follow();
     this.hasPlayed = true;
     this.cb.onPlaying();
   };
@@ -522,5 +560,6 @@ export class ContinuousSession implements ContinuousHandle {
 
   private onVisibility = () => {
     this.fill();
+    if (!this.hidden() && this.mode === "playing") this.follow();
   };
 }

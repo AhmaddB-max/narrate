@@ -8,12 +8,14 @@ import { Progress } from "@/components/ui/progress";
 import { Tooltip } from "@/components/ui/tooltip";
 import { isNativeApp } from "@/lib/platform/native";
 import { usePlayerStore } from "@/lib/store/player-store";
+import { usePronunciationStore } from "@/lib/store/pronunciation-store";
 import { useSettingsStore } from "@/lib/store/settings-store";
 import type { NarrationIndex } from "@/lib/text/narration";
 import { formatDuration, WORDS_PER_MINUTE } from "@/lib/text/narration";
 import { useKokoroStore } from "@/lib/tts/kokoro/engine";
 import { measureOffline, resumeSavingOffline, startAutoSave, stopAutoSave, stopSavingOffline, useOfflineStore } from "@/lib/tts/kokoro/offline";
 import { DEFAULT_KOKORO_VOICE, KOKORO_VOICES } from "@/lib/tts/kokoro/voices";
+import { narrator } from "@/lib/tts/controller";
 import { nativeNarration } from "@/lib/tts/native/driver";
 
 /**
@@ -29,7 +31,12 @@ export function OfflineButton({ bookId, index }: { bookId: string; index: Narrat
   const paused = useOfflineStore((s) => Boolean(s.paused[bookId]));
   const speed = useKokoroStore((s) => s.speed);
   const modelReady = useKokoroStore((s) => s.status === "ready");
-  const texts = useMemo(() => index.segments.map((s) => s.text), [index]);
+  // What the narrator reads (pronunciation fixes applied): the stored audio is keyed by it.
+  const pronunciations = usePronunciationStore((s) => s.entries);
+  const texts = useMemo(() => {
+    void pronunciations; // recompute when your pronunciations change
+    return index.segments.map((_, i) => narrator.spokenFor(index, i, "web").spoken);
+  }, [index, pronunciations]);
   const native = isNativeApp();
 
   useEffect(() => {
@@ -64,9 +71,9 @@ export function OfflineButton({ bookId, index }: { bookId: string; index: Narrat
     <Popover>
       <Tooltip label={complete ? "Narration saved for offline" : running ? `Saving for offline: ${pct}%` : "Save narration for offline"}>
         <PopoverTrigger asChild>
-          <Button variant="quiet" size={running ? "sm" : "icon"} aria-label="Offline narration" className={running ? "tabular-nums" : undefined}>
+          <Button variant="quiet" size={running ? "sm" : "icon"} aria-label="Offline narration" className={running ? "tabular-nums max-sm:size-9 max-sm:px-0" : undefined}>
             {complete ? <CircleCheckIcon className="text-primary" /> : <CloudDownloadIcon />}
-            {running && <span className="text-xs">{pct}%</span>}
+            {running && <span className="hidden text-xs sm:inline">{pct}%</span>}
           </Button>
         </PopoverTrigger>
       </Tooltip>

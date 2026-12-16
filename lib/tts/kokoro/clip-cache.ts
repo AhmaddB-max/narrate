@@ -1,6 +1,7 @@
 "use client";
 
 import { createStore, del, delMany, get, keys, set, type UseStore } from "idb-keyval";
+import { isClipTiming, type ClipTiming } from "../timing";
 
 /**
  * Stored narration: one compressed clip per sentence, kept in IndexedDB.
@@ -11,6 +12,9 @@ let store: UseStore | null | undefined;
 let known: Set<string> | null = null;
 let knownLoading: Promise<Set<string>> | null = null;
 const memory = new Map<string, Blob>(); // fallback when IndexedDB is blocked
+/** Word timings of each clip (Kokoro's phoneme durations), same keys, in their own database. */
+let timingStore: UseStore | null | undefined;
+const timingMemory = new Map<string, ClipTiming>();
 
 function idb(): UseStore | null {
   if (store !== undefined) return store;
@@ -20,6 +24,43 @@ function idb(): UseStore | null {
     store = null;
   }
   return store;
+}
+
+function timingIdb(): UseStore | null {
+  if (timingStore !== undefined) return timingStore;
+  try {
+    timingStore = typeof indexedDB !== "undefined" ? createStore("narrate-timings", "timings") : null;
+  } catch {
+    timingStore = null;
+  }
+  return timingStore;
+}
+
+/** The word timings stored with a clip, if it has any (clips made before timings existed don't). */
+export async function getTiming(key: string): Promise<ClipTiming | null> {
+  const m = timingMemory.get(key);
+  if (m) return m;
+  const s = timingIdb();
+  if (!s) return null;
+  try {
+    const t = await get<unknown>(key, s);
+    return isClipTiming(t) ? t : null;
+  } catch {
+    return null;
+  }
+}
+
+export async function putTiming(key: string, timing: ClipTiming): Promise<void> {
+  const s = timingIdb();
+  if (!s) {
+    timingMemory.set(key, timing);
+    return;
+  }
+  try {
+    await set(key, timing, s);
+  } catch {
+    timingMemory.set(key, timing);
+  }
 }
 
 /** 53-bit hash of a string (two FNV-1a passes), good enough to key sentences. */
@@ -80,8 +121,11 @@ export async function putClip(key: string, blob: Blob): Promise<void> {
 export async function deleteClip(key: string): Promise<void> {
   (await knownClips()).delete(key);
   memory.delete(key);
+  timingMemory.delete(key);
   const s = idb();
   if (s) await del(key, s).catch(() => {});
+  const t = timingIdb();
+  if (t) await del(key, t).catch(() => {});
 }
 
 export async function deleteBookClips(bookId: string): Promise<void> {
@@ -91,7 +135,10 @@ export async function deleteBookClips(bookId: string): Promise<void> {
   doomed.forEach((x) => {
     k.delete(x);
     memory.delete(x);
+    timingMemory.delete(x);
   });
   const s = idb();
   if (s && doomed.length) await delMany(doomed, s).catch(() => Promise.all(doomed.map((x) => del(x, s).catch(() => {}))));
+  const t = timingIdb();
+  if (t && doomed.length) await delMany(doomed, t).catch(() => {});
 }

@@ -212,6 +212,14 @@ try {
   const engineDevice = await ev(() => window.__narrateTest.kokoro.getState().device);
   results.device = engineDevice;
 
+  // Record every word the highlight lands on (word-by-word timing from the voice's durations).
+  await ev(() => {
+    window.__wordLog = [];
+    window.__narrateTest.player.subscribe((s, prev) => {
+      if (s.word && s.word !== prev.word) window.__wordLog.push([s.index, s.word[0], s.word[1]]);
+    });
+  });
+
   // Sample highlight vs player index while playing.
   let mismatches = 0;
   let samples = 0;
@@ -292,6 +300,27 @@ try {
   check("no buffer underruns once started", loadingAfterStart === 0, loadingAfterStart);
   check("timing matches audio length (no stalls between sentences)", worstExtra < 0.6 && Math.abs(wall - audio) / audio < 0.05, `wall ${wall.toFixed(1)} s vs audio ${audio.toFixed(1)} s, worst extra ${worstExtra.toFixed(2)} s`);
   check("highlight follows the spoken sentence", mismatches <= 1, `${mismatches} of ${samples} samples off`);
+  {
+    // Word by word: within each sentence the lit word only moves forward, and (for sentences
+    // heard from start to end) nearly every word gets its turn.
+    const log = await ev(() => window.__wordLog);
+    const bySentence = new Map();
+    for (const [i, a] of log) (bySentence.get(i) ?? bySentence.set(i, []).get(i)).push(a);
+    const indexes = [...bySentence.keys()].sort((x, y) => x - y).slice(1, -1); // whole sentences only
+    let backwards = 0;
+    let shown = 0;
+    let total = 0;
+    for (const i of indexes) {
+      const starts = bySentence.get(i);
+      for (let k = 1; k < starts.length; k++) if (starts[k] < starts[k - 1]) backwards++;
+      if (segs[i][1]) continue; // headings are short
+      shown += new Set(starts).size;
+      total += (segs[i][3].match(/\S+/g) ?? []).length;
+    }
+    results.words = { sentences: indexes.length, backwards, shown, total };
+    check("word highlight moves forward word by word", indexes.length > 20 && backwards === 0, results.words);
+    check("word highlight reaches nearly every word", total > 0 && shown / total > 0.85, `${shown} of ${total} words lit`);
+  }
 
   // Validate the current chunk decodes to its full length.
   const decoded = await ev(async () => {

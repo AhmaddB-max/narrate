@@ -30,6 +30,8 @@ public class NarrateAudioPlugin: CAPPlugin, CAPBridgedPlugin {
         CAPPluginMethod(name: "stopSpeaking", returnType: CAPPluginReturnPromise),
         CAPPluginMethod(name: "getState", returnType: CAPPluginReturnPromise),
         CAPPluginMethod(name: "diagnostics", returnType: CAPPluginReturnPromise),
+        CAPPluginMethod(name: "setLexicon", returnType: CAPPluginReturnPromise),
+        CAPPluginMethod(name: "wordTimings", returnType: CAPPluginReturnPromise),
     ]
 
     private var engine: NarrationEngine { NarrationEngine.shared }
@@ -74,6 +76,7 @@ public class NarrateAudioPlugin: CAPPlugin, CAPBridgedPlugin {
         let request = NarrationEngine.LoadRequest(
             bookId: bookId,
             texts: texts,
+            cacheKeys: call.getArray("cacheKeys", String.self) ?? [],
             pauses: Self.numbers(call.getArray("pausesMs")),
             chapters: Self.numbers(call.getArray("chapters")),
             chapterTitles: call.getArray("chapterTitles", String.self) ?? [],
@@ -258,5 +261,28 @@ public class NarrateAudioPlugin: CAPPlugin, CAPBridgedPlugin {
         onMain(call) {
             ["text": NativeLog.shared.report(context: self.engine.diagnosticsContext())]
         }
+    }
+
+    // MARK: Pronunciation and word timing
+
+    /// Narrate's pronunciation dictionary: word (or reading token) → Misaki phonemes.
+    @objc func setLexicon(_ call: CAPPluginCall) {
+        var entries: [String: String] = [:]
+        for (word, value) in call.getObject("entries") ?? [:] {
+            if let ipa = value as? String, !word.isEmpty, !ipa.isEmpty { entries[word] = ipa }
+        }
+        DispatchQueue.main.async {
+            let model = NarrationEngine.shared.model
+            Task {
+                await model.setLexicon(entries)
+                call.resolve()
+            }
+        }
+    }
+
+    @objc func wordTimings(_ call: CAPPluginCall) {
+        let bookId = call.getString("bookId") ?? ""
+        let index = Int(Self.number(call.getValue("index")) ?? -1)
+        onMain(call) { self.engine.wordTimings(bookId: bookId, index: index) }
     }
 }

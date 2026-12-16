@@ -89,6 +89,26 @@ function tone(text: string): { mp3: Uint8Array; duration: number } {
   return { mp3, duration };
 }
 
+/**
+ * Kokoro-style durations for the fake clip, like the timestamped model gives:
+ * one token per letter (a placeholder phoneme), a space token between words,
+ * punctuation tokens, BOS/EOS; frames spread over the tone's length. Lets the
+ * e2e test exercise the real word-timing path.
+ */
+function fakeTiming(text: string, duration: number) {
+  const ids: number[] = [0];
+  for (const ch of text) {
+    if (/\s/.test(ch)) ids.push(16);
+    else if (/[,.;:!?]/.test(ch)) ids.push(3);
+    else ids.push(43 + (ch.toLowerCase().charCodeAt(0) % 26));
+  }
+  ids.push(0);
+  const frames = Math.max(ids.length, Math.round(duration * 40));
+  const dur = ids.map(() => Math.floor(frames / ids.length));
+  const samples = Math.round(duration * 24000);
+  return { v: 1, sr: 24000, parts: [{ at: 1105, spf: samples / dur.reduce((a, b) => a + b, 0), ids, dur }] };
+}
+
 self.onmessage = async (e: MessageEvent) => {
   const msg = e.data as { type: "init"; device: string } | { type: "synth"; id: number; text: string; voice: string };
   if (msg.type === "init") {
@@ -110,6 +130,6 @@ self.onmessage = async (e: MessageEvent) => {
     const { mp3, duration } = tone(msg.text);
     synthCount++;
     channel.postMessage({ type: "synth", n: synthCount, chars: msg.text.length });
-    post({ type: "audio", id: msg.id, mp3: mp3.buffer, duration, ms: performance.now() - started }, [mp3.buffer]);
+    post({ type: "audio", id: msg.id, mp3: mp3.buffer, duration, ms: performance.now() - started, timing: fakeTiming(msg.text, duration) }, [mp3.buffer]);
   }
 };

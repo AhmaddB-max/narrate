@@ -7,6 +7,8 @@
  * sequencing, pauses and highlighting are the controller's job.
  */
 
+import type { SpokenSentence } from "@/lib/text/pronounce";
+
 export type ProviderId = "web-speech" | "kokoro" | "claude" | "openai" | "elevenlabs";
 
 export type VoiceQuality = "premium" | "enhanced" | "standard";
@@ -52,9 +54,12 @@ export interface SpeechHandle {
  */
 export interface ContinuousSource {
   readonly count: number;
+  /** What the voice reads for this sentence (the page's text with pronunciation fixes applied). */
   text(index: number): string;
   /** Silence after this sentence, at 1× speed. */
   pauseAfterMs(index: number): number;
+  /** The sentence as shown, with what is spoken for each word (for word-by-word highlighting). */
+  sentence?(index: number): SpokenSentence;
 }
 
 export interface ContinuousCallbacks {

@@ -226,6 +226,18 @@ const MOCK = `
     speak(o) { M.spoken.push(o.text); return new Promise((r) => setTimeout(() => r({ completed: true }), 150)); },
     stopSpeaking() { return {}; },
     getState() { return snap(); },
+    setLexicon(o) { M.lexicon = o.entries; return {}; },
+    // Kokoro-style durations for the sentence (one token per letter, spaces between words), like the native side stores.
+    wordTimings(o) {
+      if (!M.book || M.book.bookId !== o.bookId || !M.book.texts[o.index]) return { timing: null };
+      const text = M.book.texts[o.index];
+      const ids = [0];
+      for (const ch of text) ids.push(/\\s/.test(ch) ? 16 : /[,.;:!?]/.test(ch) ? 3 : 43 + (ch.toLowerCase().charCodeAt(0) % 26));
+      ids.push(0);
+      const d = dur(o.index);
+      const per = Math.max(1, Math.round((d * 40) / ids.length));
+      return { timing: { v: 1, sr: 24000, parts: [{ at: 0, spf: (d * 24000) / (per * ids.length), ids, dur: ids.map(() => per) }] } };
+    },
     diagnostics() { return { text: "Native app\\n  (stand-in used by the contract test)\\n\\nNative events (last 1, oldest first)\\n  test  app-start" }; },
     removeListener() { return {}; },
     removeAllListeners() { M.listeners = {}; return {}; },

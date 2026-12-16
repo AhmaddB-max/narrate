@@ -52,6 +52,22 @@ final class ClipStore {
         return nil
     }
 
+    private func timingURL(book: String, voice: String, hash: String) -> URL {
+        folder(book: book, voice: voice).appendingPathComponent(hash + ".json")
+    }
+
+    /// Store a sentence's word timing data (JSON) next to its audio. Best effort: a sentence
+    /// without it is highlighted with estimated timings.
+    func writeTiming(_ data: Data, book: String, voice: String, hash: String) {
+        let url = timingURL(book: book, voice: voice, hash: hash)
+        try? data.write(to: url, options: .atomic)
+    }
+
+    /// The word timing data stored with a sentence, if any.
+    func timing(book: String, voice: String, hash: String) -> Data? {
+        try? Data(contentsOf: timingURL(book: book, voice: voice, hash: hash))
+    }
+
     /// Hashes of every sentence stored for this book and voice (one directory listing).
     func knownHashes(book: String, voice: String) -> Set<String> {
         let dir = folder(book: book, voice: voice)

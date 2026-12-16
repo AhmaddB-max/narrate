@@ -3,7 +3,9 @@
 import { flushDiagnostics, logDiag, registerDiagnosticsContext } from "@/lib/diagnostics";
 import { isNativeApp } from "@/lib/platform/native";
 import { usePlayerStore } from "@/lib/store/player-store";
+import { usePronunciationStore } from "@/lib/store/pronunciation-store";
 import { useSettingsStore } from "@/lib/store/settings-store";
+import { speakable, type SpeechEngine, type SpokenSentence } from "@/lib/text/pronounce";
 import { countWords, splitSentences } from "@/lib/text/sentences";
 import { nextBlockStart, prevBlockStart, WORDS_PER_MINUTE, type NarrationIndex } from "@/lib/text/narration";
 import { toast } from "sonner";
@@ -65,7 +67,13 @@ class NarrationController {
   private lastMediaChapter = -1;
   /** Set while the provider plays continuously (on-device narrator). */
   private session: ContinuousHandle | null = null;
-  private source: { index: NarrationIndex; src: ContinuousSource } | null = null;
+  private source: { index: NarrationIndex; version: number; src: ContinuousSource } | null = null;
+  /** What each voice reads for each sentence (pronunciation fixes applied), built on demand. */
+  private spoken = new Map<string, SpokenSentence>();
+  private spokenIndex: NarrationIndex | null = null;
+  /** Bumped whenever your pronunciations change. */
+  private pronunciationVersion = 0;
+  private unsubscribePronunciations: (() => void) | null = null;
   /** Last sign of life from sentence-by-sentence providers (and the device-voice fallback). */
   private lastProgressAt = 0;
   private watchdogTimer: ReturnType<typeof setInterval> | null = null;
@@ -95,6 +103,9 @@ class NarrationController {
         session: this.session?.health(),
         stall: this.stall,
       };
+    });
+    this.unsubscribePronunciations = usePronunciationStore.subscribe((s, prev) => {
+      if (s.entries !== prev.entries) this.pronunciationsChanged();
     });
     this.unsubscribeSettings = useSettingsStore.subscribe((s, prev) => {
       if (s.narratorDevice !== prev.narratorDevice) {
@@ -134,6 +145,31 @@ class NarrationController {
     });
   }
 
+  /** The sentence as a given voice should read it (cached until the book or your pronunciations change). */
+  spokenFor(index: NarrationIndex, i: number, engine: SpeechEngine): SpokenSentence {
+    if (this.spokenIndex !== index) {
+      this.spoken.clear();
+      this.spokenIndex = index;
+    }
+    const key = `${engine}|${i}`;
+    let s = this.spoken.get(key);
+    if (!s) {
+      s = speakable(index.segments[i]?.text ?? "", engine, usePronunciationStore.getState().entries);
+      this.spoken.set(key, s);
+    }
+    return s;
+  }
+
+  /** Your pronunciations changed: re-read affected sentences from the one being heard on. */
+  private pronunciationsChanged() {
+    this.pronunciationVersion++;
+    this.spoken.clear();
+    this.source = null;
+    const playing = usePlayerStore.getState().status === "playing" || usePlayerStore.getState().status === "loading";
+    if (this.native()) this.attachNative();
+    else if (playing) this.restartSoon(0);
+  }
+
   /** Set when the on-device narrator can't load (e.g. its one-time download failed). */
   private narratorUnavailable = false;
 
@@ -150,7 +186,15 @@ class NarrationController {
     if (!isNativeApp() || !index || !meta || !bookId) return;
     const src = this.sourceFor(index);
     nativeNarration.setBook(
-      { id: bookId, index, meta, start: start ?? usePlayerStore.getState().index, pauseAfterMs: (i) => src.pauseAfterMs(i) },
+      {
+        id: bookId,
+        index,
+        meta,
+        start: start ?? usePlayerStore.getState().index,
+        pauseAfterMs: (i) => src.pauseAfterMs(i),
+        sentence: (i) => this.spokenFor(index, i, "native"),
+        version: this.pronunciationVersion,
+      },
       this.native(),
     );
   }
@@ -306,16 +350,17 @@ class NarrationController {
   }
 
   private sourceFor(index: NarrationIndex): ContinuousSource {
-    if (this.source?.index === index) return this.source.src;
+    if (this.source?.index === index && this.source.version === this.pronunciationVersion) return this.source.src;
     const src: ContinuousSource = {
       count: index.segments.length,
-      text: (i) => index.segments[i]?.text ?? "",
+      text: (i) => this.spokenFor(index, i, "web").spoken,
+      sentence: (i) => this.spokenFor(index, i, "web"),
       pauseAfterMs: (i) => {
         const seg = index.segments[i];
         return !seg ? 0 : seg.isHeading ? PAUSE_AFTER_HEADING_MS : seg.endsBlock ? PAUSE_AFTER_PARAGRAPH_MS : 0;
       },
     };
-    this.source = { index, src };
+    this.source = { index, version: this.pronunciationVersion, src };
     return src;
   }
 
@@ -729,6 +774,19 @@ class NarrationController {
     this.asideHandle?.stop();
     this.asideHandle = null;
     if (usePlayerStore.getState().aside !== "idle") usePlayerStore.setState({ aside: "idle" });
+  }
+
+  /**
+   * Say a word or phrase exactly as the narrator would in a book (your
+   * pronunciations and the built-in fixes applied), for the "Fix pronunciation"
+   * preview. `extra` is tried as an unsaved pronunciation.
+   */
+  previewPronunciation(text: string, extra?: { word: string; say: string }) {
+    const engine: SpeechEngine = this.native() ? "native" : "web";
+    const entries = usePronunciationStore.getState().entries.filter((e) => !extra || e.word !== extra.word);
+    const spoken = speakable(text, engine, extra ? [...entries, extra] : entries).spoken;
+    const s = useSettingsStore.getState();
+    this.preview(s.voices[s.provider] ?? (s.provider === "kokoro" ? DEFAULT_KOKORO_VOICE : ""), spoken);
   }
 
   /** Short sample used by the voice picker. */
