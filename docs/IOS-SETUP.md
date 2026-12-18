@@ -125,6 +125,78 @@ saved narration and reading places are not lost.
 2. Check your iPhone is chosen at the top (step 7).
 3. Click **Run** (▶︎).
 
+## 12. Prepare whole books on your Mac, then send them to your iPhone
+
+Making the narration is the heavy part. Your iPhone makes it more slowly than
+you listen, so a 10-hour book takes more than 10 hours and warms the phone.
+Your Mac's chip does the same work many times faster. So let the Mac do the
+cooking, and the iPhone only serves it: the Mac prepares the whole book, you
+send it to the iPhone as one file, and the iPhone plays it with nothing left to
+make.
+
+**Before you start:** update the Mac to **macOS 26.6 or newer** (**System
+Settings → General → Software Update**). macOS 26.4 and 26.5 have an Apple bug
+that can make the voice crash during long runs; 26.6 fixes it. (26.6 also lets
+you install Xcode 27, which your iPhone 18 needs.)
+
+### Run Narrate on the Mac (no iPhone needed)
+
+1. Open **App.xcodeproj** (step 4).
+2. At the top of the Xcode window, click the device menu next to **App** and
+   choose **My Mac (Designed for iPhone)**. (Same thing from the menu bar:
+   **Product → Destination → My Mac (Designed for iPhone)**.)
+   If it isn't in the list: click the blue **App** icon, then the **App**
+   target, then **General**. Under **Supported Destinations**, click **+** and
+   add **Mac (Designed for iPhone)**.
+3. Click **Run** (▶︎). Use the same Personal Team as for the iPhone. If the
+   Mac asks for your password so Xcode can sign the app, enter it and click
+   **Always Allow**.
+4. Narrate opens in an iPhone-sized window (Apple keeps iPhone apps that size
+   on a Mac; it can't be made bigger). The first time it downloads the voice
+   (about 200 MB) and prepares it for the Mac, as on the iPhone.
+
+### Prepare a book
+
+1. Click **Add a PDF** (a normal Mac file window opens) and review the book
+   as usual.
+2. In the library, click **•••** under the book, then **Prepare whole book
+   now**. (Or open the book, click the cloud icon at the top, then **Prepare
+   whole book now**.)
+3. Keep the Mac plugged in and the book open. The cloud icon shows how far it
+   is; click it to see the sentences done and the time left. **Pause** stops
+   it and keeps everything made so far; **Continue preparing** carries on.
+   The Mac doesn't go to sleep while it works (the screen may turn off; that's
+   fine). If you close the book or Narrate quits, open the book again and it
+   carries on by itself.
+
+### Send it to your iPhone
+
+1. When the cloud icon says **Ready to send to your iPhone**, click **Send to
+   iPhone**. Narrate makes one file called `<book title>.narratebook` (about
+   20 MB per hour of listening; the size is shown under the button).
+2. Choose **AirDrop**, then your iPhone (unlocked, nearby, Wi-Fi and Bluetooth
+   on). Or click **Save to a folder…**, save it in **iCloud Drive**, then on
+   the iPhone open the **Files** app and tap the file.
+3. On the iPhone, choose **Narrate** if it asks which app to open it with.
+   Narrate imports the book in a few seconds and says it's **ready to listen
+   offline**. You can also tap **Import book** in Narrate's library and pick
+   the file.
+4. Open the book and press play. Nothing is made on the iPhone, so it stays
+   cool, and it plays in airplane mode.
+
+Good to know:
+
+- The iPhone needs this version of Narrate (the one with **Import book** in
+  the library), so run it on the iPhone from Xcode once (steps 7 to 9) after
+  updating. Older versions don't know these files.
+- The book is narrated in the voice chosen on the Mac. Importing switches the
+  iPhone to that voice.
+- Your place, bookmarks and pronunciations travel with the book. If you later
+  change a pronunciation or edit the text on the iPhone, only the sentences
+  that changed are made again there.
+- You can do this from the **•••** menu in the library too: **Send to iPhone**
+  and **Save to a folder…** are there on the Mac.
+
 ## Getting a newer version of Narrate
 
 Download the ZIP again (step 1), replace the old folder with the new one,
@@ -159,3 +231,13 @@ saved narration stay on the iPhone.
 - `npm run test:ios-web` checks the web side of the app against a stand-in for
   the native plugin in a desktop browser; the Swift side can only be tested on
   the Mac and iPhone.
+- "Prepare on the Mac, send to the iPhone": the native side is
+  `BookPackage.swift` (the `.narratebook` file: a ZIP with stored entries,
+  `manifest.json`, `book.json`, `extras.json`, `clips/<hash>.m4a|.json|.skip`
+  keyed exactly as `ClipStore` stores them) and the `prepareBook`,
+  `exportBook`, `shareExport`, `importBook`, `takeImportedBooks` and
+  `finishImport` plugin methods; the web side is
+  `lib/tts/native/book-package.ts`. The file type (`com.arsamkhalilzad.narrate.book`,
+  extension `narratebook`) is declared in `ios/App/App/Info.plist`. Bump
+  `BookPackage.formatVersion` if the layout changes in a way older apps can't
+  read: they then refuse the file with a plain message.

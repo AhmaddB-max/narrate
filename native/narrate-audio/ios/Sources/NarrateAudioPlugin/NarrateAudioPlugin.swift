@@ -1,11 +1,14 @@
 import Capacitor
 import Foundation
+import UIKit
+import UniformTypeIdentifiers
 
 /// The bridge between the Narrate web page and the native narrator
 /// (lib/tts/native/bridge.ts is the other side). Calls arrive on Capacitor's
 /// bridge queue and are handed to the engine on the main thread.
 ///
-/// Events: "state", "progress", "model", "offline" (see NarrationEngine).
+/// Events: "state", "progress", "model", "offline" (see NarrationEngine); "export",
+/// "import", "imported", "importFailed" (a .narratebook being written or read, see BookPackage).
 @objc(NarrateAudioPlugin)
 public class NarrateAudioPlugin: CAPPlugin, CAPBridgedPlugin {
     public let identifier = "NarrateAudioPlugin"
@@ -33,11 +36,37 @@ public class NarrateAudioPlugin: CAPPlugin, CAPBridgedPlugin {
         CAPPluginMethod(name: "setLexicon", returnType: CAPPluginReturnPromise),
         CAPPluginMethod(name: "wordTimings", returnType: CAPPluginReturnPromise),
         CAPPluginMethod(name: "setPowerPolicy", returnType: CAPPluginReturnPromise),
+        CAPPluginMethod(name: "platformInfo", returnType: CAPPluginReturnPromise),
+        CAPPluginMethod(name: "prepareBook", returnType: CAPPluginReturnPromise),
+        CAPPluginMethod(name: "stopPreparing", returnType: CAPPluginReturnPromise),
+        CAPPluginMethod(name: "exportBook", returnType: CAPPluginReturnPromise),
+        CAPPluginMethod(name: "shareExport", returnType: CAPPluginReturnPromise),
+        CAPPluginMethod(name: "importBook", returnType: CAPPluginReturnPromise),
+        CAPPluginMethod(name: "takeImportedBooks", returnType: CAPPluginReturnPromise),
+        CAPPluginMethod(name: "finishImport", returnType: CAPPluginReturnPromise),
     ]
+
+    /// Kept alive while the system's document picker / save panel is showing.
+    private var pickerDelegate: PickerDelegate?
+    private var importing = false
+    private var openURLObserver: NSObjectProtocol?
 
     private var engine: NarrationEngine { NarrationEngine.shared }
 
     override public func load() {
+        // A .narratebook opened from AirDrop, Files or "Open in Narrate". Capacitor's scene
+        // proxy posts this (on a cold start, once the web view has appeared). Registered now,
+        // not later on the main queue, so the first one isn't missed.
+        openURLObserver = NotificationCenter.default.addObserver(forName: .capacitorOpenURL, object: nil, queue: .main) { [weak self] n in
+            guard let info = n.object as? [String: Any], let url = info["url"] as? URL else { return }
+            self?.openedFile(url)
+        }
+        DispatchQueue.main.async { [weak self] in
+            // In case the file arrived before this plugin was listening (it's deleted once imported).
+            if let url = SceneDelegateProxy.shared.lastURL ?? ApplicationDelegateProxy.shared.lastURL {
+                self?.openedFile(url)
+            }
+        }
         DispatchQueue.main.async { [weak self] in
             let engine = NarrationEngine.shared
             engine.emit = { [weak self] name, data in
@@ -297,5 +326,263 @@ public class NarrateAudioPlugin: CAPPlugin, CAPBridgedPlugin {
         let bookId = call.getString("bookId") ?? ""
         let index = Int(Self.number(call.getValue("index")) ?? -1)
         onMain(call) { self.engine.wordTimings(bookId: bookId, index: index) }
+    }
+    // MARK: Mac: prepare a whole book, send it to the iPhone
+
+    /// Where this copy of the app runs, so the page can offer the Mac-only actions.
+    @objc func platformInfo(_ call: CAPPluginCall) {
+        call.resolve([
+            "onMac": ProcessInfo.processInfo.isiOSAppOnMac,
+            "appVersion": BookPackage.appVersion,
+            "packageFormat": BookPackage.formatVersion,
+        ])
+    }
+
+    @objc func prepareBook(_ call: CAPPluginCall) {
+        guard let id = call.getString("bookId") else {
+            call.reject("prepareBook needs bookId")
+            return
+        }
+        onMain(call) {
+            self.engine.prepareBook(id)
+            return self.engine.offlineInfo(id)
+        }
+    }
+
+    @objc func stopPreparing(_ call: CAPPluginCall) {
+        guard let id = call.getString("bookId") else {
+            call.reject("stopPreparing needs bookId")
+            return
+        }
+        onMain(call) {
+            self.engine.stopPreparing(id)
+            return self.engine.offlineInfo(id)
+        }
+    }
+
+    /// Write `<Title>.narratebook` (book text from the page + every stored clip). Resolves with
+    /// its path and size; "export" events report progress.
+    @objc func exportBook(_ call: CAPPluginCall) {
+        guard let id = call.getString("bookId"), BookPackage.isSafeId(id), let bookJSON = call.getString("book"), !bookJSON.isEmpty else {
+            call.reject("exportBook needs bookId and book")
+            return
+        }
+        let title = call.getString("title") ?? "Book"
+        let author = call.getString("author")
+        let extras = call.getString("extras") ?? ""
+        let requestedVoice = call.getString("voice")
+        DispatchQueue.main.async {
+            let engine = self.engine
+            let voice = requestedVoice.flatMap { VoiceModel.voices.contains($0) ? $0 : nil } ?? engine.currentVoice
+            let scope = engine.exportScope(id, voice: voice)
+            let request = BookPackage.ExportRequest(
+                bookId: id, voice: voice, title: title, author: author, bookJSON: bookJSON, extrasJSON: extras, hashes: scope.hashes,
+                sentences: scope.sentences, prepared: scope.prepared)
+            let store = engine.store
+            Task.detached(priority: .userInitiated) { [weak self] in
+                do {
+                    let result = try BookPackage.export(request, store: store) { done, total in
+                        DispatchQueue.main.async { self?.notifyListeners("export", data: ["bookId": id, "done": done, "total": total]) }
+                    }
+                    var d: [String: Any] = [
+                        "path": result.url.path, "name": result.url.lastPathComponent, "bytes": result.bytes, "clips": result.clips,
+                        "voice": voice,
+                    ]
+                    if let s = scope.sentences { d["sentences"] = s }
+                    if let p = scope.prepared { d["prepared"] = p }
+                    call.resolve(d)
+                } catch {
+                    NativeLog.shared.log("error", "Export failed: \(error.localizedDescription)")
+                    call.reject(error.localizedDescription)
+                }
+            }
+        }
+    }
+
+    /// Show the share sheet (AirDrop, Save to Files…) or, with mode "save", the save panel,
+    /// for a package made by `exportBook`.
+    @objc func shareExport(_ call: CAPPluginCall) {
+        guard let path = call.getString("path") else {
+            call.reject("shareExport needs path")
+            return
+        }
+        let url = URL(fileURLWithPath: path)
+        // Only packages this app just wrote.
+        guard url.standardizedFileURL.path.hasPrefix(BookPackage.exportFolder.standardizedFileURL.path),
+            FileManager.default.fileExists(atPath: url.path)
+        else {
+            call.reject("That book file is gone. Make it again.")
+            return
+        }
+        let mode = call.getString("mode") ?? "share"
+        let anchor = call.getObject("anchor")
+        DispatchQueue.main.async {
+            guard let host = self.bridge?.viewController else {
+                call.reject("Narrate can't show the share sheet right now.")
+                return
+            }
+            if mode == "save" {
+                let picker = UIDocumentPickerViewController(forExporting: [url], asCopy: true)
+                let delegate = PickerDelegate { [weak self] urls in
+                    self?.pickerDelegate = nil
+                    call.resolve(["completed": !urls.isEmpty, "activity": "save"])
+                }
+                self.pickerDelegate = delegate
+                picker.delegate = delegate
+                host.present(picker, animated: true)
+                return
+            }
+            let sheet = UIActivityViewController(activityItems: [url], applicationActivities: nil)
+            sheet.completionWithItemsHandler = { activity, completed, _, error in
+                if let error { NativeLog.shared.log("error", "Share: \(error.localizedDescription)") }
+                var d: [String: Any] = ["completed": completed]
+                if let activity { d["activity"] = activity.rawValue }
+                call.resolve(d)
+            }
+            // On the Mac (and iPad) the sheet is a popover: point it at the button that was pressed.
+            if let pop = sheet.popoverPresentationController {
+                let view: UIView = self.bridge?.webView ?? host.view
+                pop.sourceView = view
+                if let a = anchor, let x = Self.number(a["x"]), let y = Self.number(a["y"]), let w = Self.number(a["width"]),
+                    let h = Self.number(a["height"])
+                {
+                    let top = (self.bridge?.webView?.scrollView.adjustedContentInset.top) ?? 0
+                    pop.sourceRect = CGRect(x: x, y: y + top, width: max(1, w), height: max(1, h))
+                } else {
+                    pop.sourceRect = CGRect(x: view.bounds.midX, y: view.bounds.midY, width: 1, height: 1)
+                    pop.permittedArrowDirections = []
+                }
+            }
+            host.present(sheet, animated: true)
+        }
+    }
+
+    /// "Import book": pick a .narratebook with the system's file picker and unpack it.
+    /// Resolves with the book's summary (the page then calls takeImportedBooks) or `cancelled`.
+    @objc func importBook(_ call: CAPPluginCall) {
+        DispatchQueue.main.async {
+            guard let host = self.bridge?.viewController else {
+                call.reject("Narrate can't show the file picker right now.")
+                return
+            }
+            let type = UTType(filenameExtension: BookPackage.fileExtension) ?? .data
+            let picker = UIDocumentPickerViewController(forOpeningContentTypes: [type], asCopy: true)
+            picker.allowsMultipleSelection = false
+            let delegate = PickerDelegate { [weak self] urls in
+                guard let self else { return }
+                self.pickerDelegate = nil
+                guard let url = urls.first else {
+                    call.resolve(["cancelled": true])
+                    return
+                }
+                self.runImport(url) { result in
+                    switch result {
+                    case .success(let summary): call.resolve(summary)
+                    case .failure(let error): call.reject(error.localizedDescription)
+                    }
+                }
+            }
+            self.pickerDelegate = delegate
+            picker.delegate = delegate
+            host.present(picker, animated: true)
+        }
+    }
+
+    /// Books unpacked natively that the page hasn't added to its library yet.
+    @objc func takeImportedBooks(_ call: CAPPluginCall) {
+        DispatchQueue.global(qos: .userInitiated).async {
+            call.resolve(["books": PendingImports.all()])
+        }
+    }
+
+    /// The page has the book in its library: forget the pending copy.
+    @objc func finishImport(_ call: CAPPluginCall) {
+        guard let id = call.getString("bookId") else {
+            call.reject("finishImport needs bookId")
+            return
+        }
+        PendingImports.remove(id)
+        call.resolve()
+    }
+
+    private func openedFile(_ url: URL) {
+        guard url.isFileURL, url.pathExtension.lowercased() == BookPackage.fileExtension,
+            FileManager.default.fileExists(atPath: url.path)
+        else { return }
+        runImport(url) { _ in }
+    }
+
+    /// Unpack a package off the main thread. The book waits in PendingImports until the page
+    /// has added it (an "imported" event says so, kept until the page listens).
+    private func runImport(_ url: URL, completion: @escaping (Result<[String: Any], Error>) -> Void) {
+        guard !importing else {
+            completion(.failure(BookPackage.Failure("Another book is being imported. Try again when it's done.")))
+            return
+        }
+        importing = true
+        let store = engine.store
+        let name = url.lastPathComponent
+        notifyListeners("import", data: ["name": name, "done": 0, "total": 0])
+        Task.detached(priority: .userInitiated) { [weak self] in
+            let scoped = url.startAccessingSecurityScopedResource()
+            defer { if scoped { url.stopAccessingSecurityScopedResource() } }
+            let result: Result<[String: Any], Error>
+            do {
+                let imported = try BookPackage.importPackage(at: url, store: store) { done, total in
+                    DispatchQueue.main.async { self?.notifyListeners("import", data: ["name": name, "done": done, "total": total]) }
+                }
+                try PendingImports.save(imported)
+                result = .success([
+                    "bookId": imported.bookId, "title": imported.title, "voice": imported.voice, "clips": imported.clips,
+                    "bytes": imported.bytes,
+                ])
+                DispatchQueue.main.async { NarrationEngine.shared.clipsImported(bookId: imported.bookId, voice: imported.voice) }
+            } catch {
+                NativeLog.shared.log("error", "Import failed: \(error.localizedDescription)", ["file": name])
+                result = .failure(error)
+            }
+            // The copy iOS made for us (Inbox, picker copy) isn't needed any more.
+            if NarrateAudioPlugin.isOwnCopy(url) { try? FileManager.default.removeItem(at: url) }
+            DispatchQueue.main.async {
+                guard let self else { return }
+                self.importing = false
+                switch result {
+                case .success(let summary): self.notifyListeners("imported", data: summary, retainUntilConsumed: true)
+                case .failure(let error):
+                    self.notifyListeners("importFailed", data: ["name": name, "message": error.localizedDescription], retainUntilConsumed: true)
+                }
+                completion(result)
+            }
+        }
+    }
+
+    /// A file inside this app's own container (a copy made for us), not the person's original.
+    private static func isOwnCopy(_ url: URL) -> Bool {
+        let home = URL(fileURLWithPath: NSHomeDirectory()).standardizedFileURL.resolvingSymlinksInPath().path
+        let path = url.standardizedFileURL.resolvingSymlinksInPath().path
+        return path.hasPrefix(home + "/")
+    }
+}
+
+/// Forwards the document picker's answer (picked URLs, or none when cancelled) once.
+private final class PickerDelegate: NSObject, UIDocumentPickerDelegate {
+    private var done: (([URL]) -> Void)?
+
+    init(_ done: @escaping ([URL]) -> Void) {
+        self.done = done
+    }
+
+    func documentPicker(_ controller: UIDocumentPickerViewController, didPickDocumentsAt urls: [URL]) {
+        finish(urls)
+    }
+
+    func documentPickerWasCancelled(_ controller: UIDocumentPickerViewController) {
+        finish([])
+    }
+
+    private func finish(_ urls: [URL]) {
+        let d = done
+        done = nil
+        d?(urls)
     }
 }

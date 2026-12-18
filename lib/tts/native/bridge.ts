@@ -57,6 +57,67 @@ export interface NativeOfflineInfo {
   voice: string;
   /** Why saving is waiting (charger, setting, low power, heat); absent when it isn't. */
   held?: SaveHold | null;
+  /** "Prepare whole book now" is under way for this book (full speed, see prepareBook). */
+  preparing?: boolean;
+  /** While preparing: seconds of work left, from this device's measured speed. */
+  etaSeconds?: number;
+  /** While preparing: sentences made since it started, and for how long it has run. */
+  preparedThisRun?: number;
+  elapsedSeconds?: number;
+}
+
+export interface NativePlatformInfo {
+  /** The iPhone app running on an Apple-silicon Mac ("Designed for iPhone"). */
+  onMac: boolean;
+  appVersion: string;
+  /** The .narratebook format version this build writes (and the newest it reads). */
+  packageFormat: number;
+}
+
+export interface NativeExportOptions {
+  bookId: string;
+  voice: string;
+  title: string;
+  author?: string;
+  /** The book exactly as stored in the library (JSON). */
+  book: string;
+  /** Reading place, bookmarks, pronunciations (JSON, see lib/tts/native/book-package.ts). */
+  extras: string;
+}
+
+export interface NativeExportResult {
+  path: string;
+  /** "<Title>.narratebook" */
+  name: string;
+  bytes: number;
+  /** Sentence clips in the file. */
+  clips: number;
+  voice: string;
+  /** When the book was open in this voice: its sentences, and how many are prepared. */
+  sentences?: number;
+  prepared?: number;
+}
+
+export interface NativeImportSummary {
+  bookId: string;
+  title: string;
+  voice: string;
+  clips: number;
+  bytes: number;
+}
+
+/** A book unpacked natively, waiting to be added to the library (JSON texts as in the package). */
+export interface NativePendingImport extends NativeImportSummary {
+  manifest: string;
+  book: string;
+  extras: string;
+}
+
+export interface NativePackageProgress {
+  bookId?: string;
+  name?: string;
+  done: number;
+  total: number;
 }
 
 export interface NativeLoadBookOptions {
@@ -106,10 +167,33 @@ export interface NarrateAudioPlugin {
   diagnostics(): Promise<{ text: string }>;
   /** "Save the whole book in the background": only while charging / always / never (kept natively, applies before the page wakes). */
   setPowerPolicy(options: { backgroundSave: BackgroundSave }): Promise<void>;
+  /** Where this copy runs (the Mac-only actions need `onMac`). */
+  platformInfo(): Promise<NativePlatformInfo>;
+  /** "Prepare whole book now": every sentence, full speed, no charger rule (the book must be open). */
+  prepareBook(options: { bookId: string }): Promise<NativeOfflineInfo>;
+  /** Pause preparing (what's made is kept). */
+  stopPreparing(options: { bookId: string }): Promise<NativeOfflineInfo>;
+  /** Write `<Title>.narratebook`: the book and every stored sentence clip. Progress: "export" events. */
+  exportBook(options: NativeExportOptions): Promise<NativeExportResult>;
+  /** Share sheet (AirDrop, Save to Files) or, with mode "save", the save panel, for an exported file. */
+  shareExport(options: { path: string; mode?: "share" | "save"; anchor?: { x: number; y: number; width: number; height: number } }): Promise<{
+    completed: boolean;
+    activity?: string;
+  }>;
+  /** Pick a .narratebook and unpack it. Then takeImportedBooks() has it. */
+  importBook(): Promise<NativeImportSummary | { cancelled: true }>;
+  takeImportedBooks(): Promise<{ books: NativePendingImport[] }>;
+  /** The book is in the library: drop the native side's pending copy. */
+  finishImport(options: { bookId: string }): Promise<void>;
   addListener(event: "state", fn: (e: NativeStateEvent) => void): Promise<PluginListenerHandle>;
   addListener(event: "progress", fn: (e: NativeProgressEvent) => void): Promise<PluginListenerHandle>;
   addListener(event: "model", fn: (e: NativeModelInfo) => void): Promise<PluginListenerHandle>;
   addListener(event: "offline", fn: (e: NativeOfflineInfo) => void): Promise<PluginListenerHandle>;
+  addListener(event: "export", fn: (e: NativePackageProgress) => void): Promise<PluginListenerHandle>;
+  addListener(event: "import", fn: (e: NativePackageProgress) => void): Promise<PluginListenerHandle>;
+  /** A .narratebook was unpacked (from the picker, AirDrop or "Open in Narrate"). Kept until listened to. */
+  addListener(event: "imported", fn: (e: NativeImportSummary) => void): Promise<PluginListenerHandle>;
+  addListener(event: "importFailed", fn: (e: { name: string; message: string }) => void): Promise<PluginListenerHandle>;
 }
 
 export const NarrateAudio = registerPlugin<NarrateAudioPlugin>("NarrateAudio");

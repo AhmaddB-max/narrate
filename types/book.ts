@@ -78,6 +78,8 @@ export interface BookMeta {
   source: BookSource;
   /** True once a copy has been synced to the person's Claude account. */
   cloud?: boolean;
+  /** iPhone app: imported from a .narratebook with every sentence already narrated in this voice. */
+  prepared?: { voice: string; at: number };
 }
 
 /** A position in the narration, resilient to edits (blockId + sentence) with a fast-path index. */

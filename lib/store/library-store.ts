@@ -10,6 +10,8 @@ interface LibraryState {
   upsertFromBook: (book: Book) => void;
   upsertMeta: (meta: BookMeta) => void;
   markCloud: (id: string) => void;
+  /** Imported with its narration (a .narratebook): shown as ready to listen offline. */
+  markPrepared: (id: string, voice: string) => void;
   remove: (id: string) => void;
 }
 
@@ -35,7 +37,9 @@ export const useLibraryStore = create<LibraryState>()(
       upsertFromBook: (book) =>
         set((s) => {
           const prev = s.books.find((b) => b.id === book.id);
-          const meta = { ...metaFromBook(book), cloud: prev?.cloud };
+          // "Prepared" holds while the text is unchanged (an edit changes what's narrated).
+          const prepared = prev?.prepared && prev.updatedAt === book.updatedAt ? prev.prepared : undefined;
+          const meta = { ...metaFromBook(book), cloud: prev?.cloud, ...(prepared ? { prepared } : {}) };
           return { books: prev ? s.books.map((b) => (b.id === book.id ? meta : b)) : [meta, ...s.books] };
         }),
       upsertMeta: (meta) =>
@@ -45,6 +49,7 @@ export const useLibraryStore = create<LibraryState>()(
           return { books: books.sort((a, b) => b.createdAt - a.createdAt) };
         }),
       markCloud: (id) => set((s) => ({ books: s.books.map((b) => (b.id === id ? { ...b, cloud: true } : b)) })),
+      markPrepared: (id, voice) => set((s) => ({ books: s.books.map((b) => (b.id === id ? { ...b, prepared: { voice, at: Date.now() } } : b)) })),
       remove: (id) => set((s) => ({ books: s.books.filter((b) => b.id !== id) })),
     }),
     { name: "narrate-library", storage: createJSONStorage(() => localStorage), version: 1 },

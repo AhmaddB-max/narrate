@@ -33,6 +33,8 @@ import { useProgressStore } from "@/lib/store/progress-store";
 import { RATE_MAX, RATE_MIN, useSettingsStore } from "@/lib/store/settings-store";
 import { buildNarrationIndex, positionFor, resolvePosition, type NarrationIndex } from "@/lib/text/narration";
 import { narrator } from "@/lib/tts/controller";
+import { nativeNarration } from "@/lib/tts/native/driver";
+import { isNativeApp } from "@/lib/platform/native";
 import { cn, copyText, isTypingTarget } from "@/lib/utils";
 import { hrefFor, takeIntent } from "@/lib/router";
 import type { Bookmark } from "@/types/book";
@@ -144,6 +146,8 @@ export function ReaderView({ id }: { id: string }) {
       setViewChapter(startChapter);
       requestAnimationFrame(() => applyHighlight({ scroll: true }));
       if (intent.play) narrator.play();
+      // From the library on the Mac: "Prepare whole book now" (after the book is handed to the native side).
+      if (intent.prepare && isNativeApp()) nativeNarration.prepareBook(id);
     } else if (loadedIndex.current !== index) {
       const pos = positionFor(loadedIndex.current, usePlayerStore.getState().index);
       narrator.reindex(index, resolvePosition(index, pos ?? undefined));

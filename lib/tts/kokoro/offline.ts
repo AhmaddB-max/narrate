@@ -39,6 +39,10 @@ interface OfflineJob {
   /** Why saving is waiting, if it is (a run exists but doesn't use the voice now). */
   held?: SaveHold | null;
   error?: string;
+  /** iPhone app on a Mac: "Prepare whole book now" is under way (full speed). */
+  preparing?: boolean;
+  /** While preparing: seconds of work left, from the measured speed. */
+  etaSeconds?: number;
 }
 
 const PAUSED_KEY = "narrate-autosave-paused";

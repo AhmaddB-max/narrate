@@ -1,7 +1,7 @@
 "use client";
 
 import { useState } from "react";
-import { EllipsisIcon, FilePenLineIcon, PlayIcon, Trash2Icon } from "lucide-react";
+import { CircleCheckIcon, EllipsisIcon, FilePenLineIcon, FolderDownIcon, PlayIcon, SendIcon, Trash2Icon, ZapIcon } from "lucide-react";
 import {
   AlertDialog,
   AlertDialogAction,
@@ -22,10 +22,16 @@ import {
 import { formatDuration, WORDS_PER_MINUTE } from "@/lib/text/narration";
 import type { BookMeta, BookProgress } from "@/types/book";
 import { BookCover } from "./book-cover";
-import { hrefFor } from "@/lib/router";
+import { hrefFor, navigate } from "@/lib/router";
+import { useSettingsStore } from "@/lib/store/settings-store";
+import { DEFAULT_KOKORO_VOICE } from "@/lib/tts/kokoro/voices";
+import { sendToIPhone } from "@/lib/tts/native/book-package";
 
-export function BookCard({ book, progress, onDelete }: { book: BookMeta; progress?: BookProgress; onDelete: () => void }) {
+export function BookCard({ book, progress, onDelete, onMac = false }: { book: BookMeta; progress?: BookProgress; onDelete: () => void; onMac?: boolean }) {
   const [confirming, setConfirming] = useState(false);
+  const voice = useSettingsStore((s) => s.voices.kokoro) ?? DEFAULT_KOKORO_VOICE;
+  // Imported from the Mac with every sentence narrated (in the voice in use).
+  const ready = book.prepared?.voice === voice;
   const pct = progress ? Math.round(progress.percent * 100) : 0;
   const listenTime = formatDuration(book.wordCount / WORDS_PER_MINUTE);
 
@@ -48,6 +54,12 @@ export function BookCard({ book, progress, onDelete }: { book: BookMeta; progres
             </a>
           </h3>
           <p className="mt-0.5 truncate text-[13px] text-muted-foreground">{book.author ?? `${listenTime} of listening`}</p>
+          {ready && (
+            <p className="mt-1 flex items-center gap-1 text-[11px] font-medium text-primary">
+              <CircleCheckIcon className="size-3" aria-hidden="true" />
+              Ready to listen offline
+            </p>
+          )}
         </div>
         <DropdownMenu>
           <DropdownMenuTrigger asChild>
@@ -66,6 +78,20 @@ export function BookCard({ book, progress, onDelete }: { book: BookMeta; progres
                 <FilePenLineIcon /> Review text
               </a>
             </DropdownMenuItem>
+            {onMac && (
+              <>
+                <DropdownMenuSeparator />
+                <DropdownMenuItem onSelect={() => navigate({ name: "book", id: book.id }, { prepare: true })}>
+                  <ZapIcon /> Prepare whole book now
+                </DropdownMenuItem>
+                <DropdownMenuItem onSelect={() => void sendToIPhone(book.id, null, "share")}>
+                  <SendIcon /> Send to iPhone
+                </DropdownMenuItem>
+                <DropdownMenuItem onSelect={() => void sendToIPhone(book.id, null, "save")}>
+                  <FolderDownIcon /> Save to a folder…
+                </DropdownMenuItem>
+              </>
+            )}
             <DropdownMenuSeparator />
             <DropdownMenuItem variant="destructive" onSelect={() => setConfirming(true)}>
               <Trash2Icon /> Remove from library

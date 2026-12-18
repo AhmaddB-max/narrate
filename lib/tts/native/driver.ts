@@ -230,6 +230,16 @@ class NativeNarration {
     void this.run("stopSaving", async () => this.onOffline(await NarrateAudio.stopSaving({ bookId })));
   }
 
+  /** "Prepare whole book now" (the Mac): every sentence, at full speed. */
+  prepareBook(bookId: string) {
+    this.start();
+    void this.run("prepareBook", async () => this.onOffline(await NarrateAudio.prepareBook({ bookId })));
+  }
+
+  stopPreparing(bookId: string) {
+    void this.run("stopPreparing", async () => this.onOffline(await NarrateAudio.stopPreparing({ bookId })));
+  }
+
   deleteBook(bookId: string) {
     if (!isNativeApp()) return;
     void this.run("deleteBook", () => NarrateAudio.deleteBook({ bookId }));
@@ -381,7 +391,19 @@ class NativeNarration {
       if (o.paused) paused[o.bookId] = true;
       else delete paused[o.bookId];
       return {
-        jobs: { ...s.jobs, [o.bookId]: { done: o.done, total: o.total, running: o.running, voice: o.voice, auto: true, held: o.paused ? null : (o.held ?? null) } },
+        jobs: {
+          ...s.jobs,
+          [o.bookId]: {
+            done: o.done,
+            total: o.total,
+            running: o.running,
+            voice: o.voice,
+            auto: true,
+            held: o.paused ? null : (o.held ?? null),
+            preparing: Boolean(o.preparing),
+            etaSeconds: o.etaSeconds,
+          },
+        },
         paused,
       };
     });

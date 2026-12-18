@@ -135,6 +135,29 @@ final class NarrationEngine {
     private var fulls = 0
     private var lastBurst: String = "none"
 
+    // MARK: Mac ("Prepare whole book now")
+
+    /// Running as the iPhone app on an Apple-silicon Mac ("Designed for iPhone"). There the
+    /// page is never suspended, the Mac is (normally) plugged in, and whole books are
+    /// prepared at full speed to be sent to the iPhone (BookPackage).
+    let onMac = ProcessInfo.processInfo.isiOSAppOnMac
+    /// Books to generate completely, now, as fast as the chip allows: no charger rule, no
+    /// Low Power Mode hold, no rests; only a seriously hot chip makes it wait. Remembered,
+    /// so preparing carries on when the book is opened again (e.g. after a crash).
+    private static let preparingKey = "narrate.preparing"
+    private var preparing = Set(UserDefaults.standard.stringArray(forKey: NarrationEngine.preparingKey) ?? [])
+    /// Keeps the Mac (or iPhone) from idle sleep and App Nap while a book is being prepared.
+    private var prepareActivity: NSObjectProtocol?
+    private var prepareStarted: Date?
+    private var prepareStartDone = 0
+    /// Measured work per byte of sentence text (smoothed), for "time left".
+    private var secondsPerByte: Double?
+    /// Sentences (by hash) with nothing to say, stored as markers so they count as done.
+    private var skipped = Set<String>()
+
+    /// Generating counts as foreground work: on the Mac the app is never really in the background.
+    private var foreground: Bool { appActive || onMac }
+
     /// Listening time (seconds, at the current speed) to keep ready, and how long to rest
     /// between sentences (as a multiple of the work the last one took).
     private struct Targets {
@@ -205,7 +228,8 @@ final class NarrationEngine {
             "app-start", nil,
             [
                 "os": UIDevice.current.systemVersion, "model": UIDevice.current.model, "charging": charging, "lowPower": lowPower,
-                "thermal": Self.thermalName(thermal), "backgroundSave": backgroundSave.rawValue,
+                "thermal": Self.thermalName(thermal), "backgroundSave": backgroundSave.rawValue, "onMac": onMac,
+                "preparing": preparing.count,
             ])
     }
 
@@ -293,6 +317,19 @@ final class NarrationEngine {
         state = .idle
         refilling = true
         NativeLog.shared.log("book-load", nil, ["sentences": b.count, "stored": knownUnique, "at": index])
+        if preparing.contains(b.id) {
+            if knownUnique < b.unique.count {
+                // "Prepare whole book now" was under way when the book was closed (or the app quit): carry on.
+                forcedSave.insert(b.id)
+                setAutosavePaused(b.id, false)
+                beginPrepareRun(b)
+                NativeLog.shared.log("prepare-resume", nil, ["done": knownUnique, "total": b.unique.count])
+            } else {
+                preparing.remove(b.id)
+                persistPreparing()
+            }
+        }
+        updatePrepareActivity()
         stateChanged()
         updateNowPlaying(force: true)
         ensureGenerator()
@@ -307,8 +344,10 @@ final class NarrationEngine {
         stopPlayback(newState: .idle)
         book = nil
         known.removeAll()
+        skipped.removeAll()
         knownUnique = 0
         nowPlaying.clear()
+        updatePrepareActivity()
         emitState()
     }
 
@@ -348,7 +387,20 @@ final class NarrationEngine {
     private func reloadKnown() {
         guard let b = book else { return }
         known = store.knownHashes(book: b.id, voice: voice)
-        knownUnique = b.unique.reduce(0) { $0 + (known.contains($1) ? 1 : 0) }
+        // Sentences with nothing to say (e.g. a lone dash), found earlier: played as a short silence.
+        skipped = store.skippedHashes(book: b.id, voice: voice).subtracting(known)
+        failed.formUnion(skipped)
+        knownUnique = b.unique.reduce(0) { $0 + (known.contains($1) || skipped.contains($1) ? 1 : 0) }
+    }
+
+    /// Clips for this book were added from outside (an imported .narratebook): count them.
+    func clipsImported(bookId: String, voice v: String) {
+        guard let b = book, b.id == bookId, v == voice else { return }
+        reloadKnown()
+        NativeLog.shared.log("clips-imported", nil, ["stored": knownUnique, "total": b.unique.count])
+        if knownUnique >= b.unique.count && wantsPlay { feed() }
+        poke()
+        emitOffline(force: true)
     }
 
     // MARK: - Transport
@@ -637,12 +689,20 @@ final class NarrationEngine {
 
     /// Counters, and a rest before the next sentence when the device is warm.
     private func generated(_ job: Job, seconds: Double) {
+        let bytes = Double(max(1, job.text.utf8.count))
+        secondsPerByte = secondsPerByte.map { $0 * 0.9 + (seconds / bytes) * 0.1 } ?? seconds / bytes
         if job.ahead {
             aheadWork += seconds
             aheadCount += 1
         } else {
             backgroundWork += seconds
             backgroundCount += 1
+        }
+        if preparing.contains(job.bookId) {
+            // "Prepare whole book now": no rests (a seriously hot chip holds it in saveHold instead).
+            restUntil = nil
+            finishPreparingIfDone()
+            return
         }
         var factor = targets().restFactor
         // Saving the rest of the book while merely warm: let the chip breathe between sentences.
@@ -682,7 +742,7 @@ final class NarrationEngine {
     private func nextJob() -> Job? {
         guard let b = book, b.count > 0 else { return nil }
         guard modelInfo?.status == .ready else { return nil }
-        if backgroundBlocked && !appActive { return nil }
+        if backgroundBlocked && !foreground { return nil }
         if consecutiveFailures >= 6 { return nil }
         func job(_ i: Int, ahead: Bool, urgent: Bool = false) -> Job {
             Job(index: i, hash: b.hashes[i], text: b.texts[i], bookId: b.id, voice: voice, ahead: ahead, urgent: urgent)
@@ -763,6 +823,10 @@ final class NarrationEngine {
     /// Why saving the rest of a book should wait (nil: go ahead).
     private func saveHold(_ id: String) -> String? {
         if autosavePaused(id) { return "paused" }
+        if preparing.contains(id) {
+            // Full speed, plugged in or not, Low Power Mode or not; only real heat waits.
+            return thermal == .serious || thermal == .critical ? "thermal" : nil
+        }
         let forced = forcedSave.contains(id)
         if !forced && backgroundSave == .never { return "setting" }
         if !forced && backgroundSave == .charging && !charging { return "charger" }
@@ -791,6 +855,9 @@ final class NarrationEngine {
     private func readPower() {
         let battery = UIDevice.current.batteryState
         charging = battery == .charging || battery == .full
+        // A Mac: on mains power unless it reports running on battery (a desktop Mac, or one
+        // UIKit can't read, reports `.unknown`).
+        if onMac { charging = battery != .unplugged }
         lowPower = ProcessInfo.processInfo.isLowPowerModeEnabled
         thermal = ProcessInfo.processInfo.thermalState
     }
@@ -826,12 +893,15 @@ final class NarrationEngine {
         defer { inFlight = nil }
         let store = self.store
         do {
-            let clip = try await model.synthesize(text: job.text, voice: job.voice, processorOnly: !appActive && backgroundOnProcessor)
+            let clip = try await model.synthesize(text: job.text, voice: job.voice, processorOnly: !foreground && backgroundOnProcessor)
             let samples = clip.samples
             let timing = clip.timing
             guard book?.id == job.bookId, voice == job.voice else { return }
             if samples.isEmpty {
                 failed.insert(job.hash)
+                // Remembered (and sent with the book), so it counts as done and is never tried again.
+                store.markSkipped(book: job.bookId, voice: job.voice, hash: job.hash)
+                if skipped.insert(job.hash).inserted, !known.contains(job.hash), book?.unique.contains(job.hash) == true { knownUnique += 1 }
                 NativeLog.shared.log("unspeakable", nil, ["at": job.index, "chars": job.text.count])
             } else {
                 let (bookId, voice, hash) = (job.bookId, job.voice, job.hash)
@@ -850,7 +920,7 @@ final class NarrationEngine {
             return
         } catch {
             let message = VoiceModel.describe(error)
-            if !appActive {
+            if !foreground {
                 // iOS can keep background apps off the Neural Engine and the graphics chip.
                 // First try the processor; if that fails too, playback continues from what's
                 // prepared and generating resumes when the app is opened.
@@ -940,7 +1010,10 @@ final class NarrationEngine {
 
     func offlineInfo(_ id: String) -> [String: Any] {
         guard let b = book, b.id == id else {
-            return ["bookId": id, "done": 0, "total": 0, "running": false, "paused": autosavePaused(id), "voice": voice]
+            return [
+                "bookId": id, "done": 0, "total": 0, "running": false, "paused": autosavePaused(id), "voice": voice,
+                "preparing": preparing.contains(id),
+            ]
         }
         let paused = autosavePaused(id)
         let complete = knownUnique >= b.unique.count
@@ -950,8 +1023,107 @@ final class NarrationEngine {
             "bookId": id, "done": knownUnique, "total": b.unique.count, "running": running, "paused": paused, "voice": voice,
         ]
         if let hold, hold != "paused", !complete { d["held"] = hold }
+        if preparing.contains(id) && !complete {
+            d["preparing"] = true
+            // Time left from the measured speed of this device (seconds of work per byte of text).
+            if let spb = secondsPerByte { d["etaSeconds"] = (Double(remainingBytes(b)) * spb).rounded() }
+            if let started = prepareStarted {
+                d["preparedThisRun"] = max(0, knownUnique - prepareStartDone)
+                d["elapsedSeconds"] = Date().timeIntervalSince(started).rounded()
+            }
+        }
         return d
     }
+
+    /// Text still to generate (bytes of the sentences not stored yet), for "time left".
+    private func remainingBytes(_ b: Book) -> Int {
+        var seen = Set<String>()
+        var n = 0
+        for (i, h) in b.hashes.enumerated() where !known.contains(h) && !failed.contains(h) && seen.insert(h).inserted {
+            n += b.texts[i].utf8.count
+        }
+        return n
+    }
+
+    /// "Prepare whole book now" (the Mac): generate every sentence at full speed. The book
+    /// must be open (it's generated from the text the page sent); it carries on if reopened.
+    func prepareBook(_ id: String) {
+        preparing.insert(id)
+        persistPreparing()
+        setAutosavePaused(id, false)
+        forcedSave.insert(id)
+        NativeLog.shared.log(
+            "prepare-start", nil,
+            ["onMac": onMac, "loaded": book?.id == id, "charging": charging, "lowPower": lowPower, "thermal": Self.thermalName(thermal)])
+        if let b = book, b.id == id {
+            consecutiveFailures = 0
+            backgroundBlocked = false
+            restUntil = nil
+            beginPrepareRun(b)
+            requestModel()
+            ensureGenerator()
+            poke()
+        }
+        updatePrepareActivity()
+        emitOffline(force: true)
+    }
+
+    /// Pause (or cancel) preparing: everything made so far is kept; "Prepare" again continues.
+    func stopPreparing(_ id: String) {
+        let was = preparing.remove(id) != nil
+        persistPreparing()
+        setAutosavePaused(id, true)
+        forcedSave.remove(id)
+        if was { NativeLog.shared.log("prepare-stop", nil, ["done": book?.id == id ? knownUnique : -1]) }
+        updatePrepareActivity()
+        emitOffline(force: true)
+    }
+
+    private func beginPrepareRun(_ b: Book) {
+        prepareStarted = Date()
+        prepareStartDone = knownUnique
+    }
+
+    private func persistPreparing() {
+        UserDefaults.standard.set(Array(preparing).sorted(), forKey: Self.preparingKey)
+    }
+
+    /// Every sentence is stored: preparing is finished.
+    private func finishPreparingIfDone() {
+        guard let b = book, preparing.contains(b.id), knownUnique >= b.unique.count else { return }
+        preparing.remove(b.id)
+        persistPreparing()
+        let minutes = prepareStarted.map { Date().timeIntervalSince($0) / 60 } ?? 0
+        NativeLog.shared.log(
+            "prepare-done", nil, ["sentences": b.unique.count, "minutes": String(format: "%.1f", minutes), "speed": modelInfo?.speed ?? 0])
+        prepareStarted = nil
+        updatePrepareActivity()
+        emitOffline(force: true)
+    }
+
+    /// While a book is being prepared, keep the system awake (and out of App Nap on the Mac);
+    /// the display may still sleep. Let go as soon as it's done, paused or closed.
+    private func updatePrepareActivity() {
+        let want: Bool = {
+            guard let b = book, preparing.contains(b.id) else { return false }
+            return knownUnique < b.unique.count
+        }()
+        if want, prepareActivity == nil {
+            prepareActivity = ProcessInfo.processInfo.beginActivity(options: [.userInitiated], reason: "Preparing a book for offline listening")
+        } else if !want, let a = prepareActivity {
+            ProcessInfo.processInfo.endActivity(a)
+            prepareActivity = nil
+        }
+    }
+
+    /// What "Send to iPhone" packs for a book: its current sentences when it's open in this
+    /// voice (nil: every clip stored for it), and how much of it is prepared.
+    func exportScope(_ id: String, voice v: String) -> (hashes: Set<String>?, sentences: Int?, prepared: Int?) {
+        guard let b = book, b.id == id, v == voice else { return (nil, nil, nil) }
+        return (b.unique, b.unique.count, knownUnique)
+    }
+
+    var currentVoice: String { voice }
 
     /// "Continue saving" (follow the setting again) or, with `force`, "Save now anyway".
     func saveOffline(_ id: String, force: Bool = false) {
@@ -977,6 +1149,7 @@ final class NarrationEngine {
     }
 
     func deleteBook(_ id: String) {
+        if preparing.remove(id) != nil { persistPreparing() }
         if book?.id == id { unload() }
         store.deleteBook(id)
         UserDefaults.standard.removeObject(forKey: positionKey(id))
@@ -1197,7 +1370,7 @@ final class NarrationEngine {
     /// at most twice a second (the page times the words in between itself); a full
     /// update is sent when it comes back and whenever the sentence changes.
     private func emitProgress(force: Bool) {
-        guard let b = book, appActive else { return }
+        guard let b = book, foreground else { return }
         let now = Date().timeIntervalSince1970
         if !force && now - lastProgressEmit < 0.5 { return }
         lastProgressEmit = now
@@ -1211,7 +1384,7 @@ final class NarrationEngine {
     }
 
     private func emitOffline(force: Bool) {
-        guard let b = book, appActive || force else { return }
+        guard let b = book, foreground || force else { return }
         let now = Date().timeIntervalSince1970
         if !force && now - lastOfflineEmit < 1 { return }
         lastOfflineEmit = now
@@ -1265,6 +1438,8 @@ final class NarrationEngine {
             "energy": "generation \(workText) s (read-ahead \(aheadText) s / \(aheadCount) sentences, saving \(savingText) s / \(backgroundCount)) for \(minutesText) min of listening: \(perMinute) s per listening minute (read-ahead only \(aheadPerMinute))",
             "readAhead": "\(phase), ready \(readyText), target \(Int(t.high))/\(Int(t.low)) s, \(refills) refills / \(fulls) fulls, last \(lastBurst)",
             "power": "charging \(charging), low power \(lowPower), thermal \(Self.thermalName(thermal)), background save \(backgroundSave.rawValue), saving held: \(held)",
+            "mac": onMac ? "yes (Designed for iPhone)" : "no",
+            "preparing": book.map { preparing.contains($0.id) ? "yes, \(knownUnique)/\($0.unique.count)" : "no" } ?? "no",
             "modelLoads": modelInfo?.loads ?? 0,
             "state": state.rawValue,
             "at": "\(index)/\(book?.count ?? 0)",

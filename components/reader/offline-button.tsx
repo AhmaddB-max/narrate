@@ -1,7 +1,7 @@
 "use client";
 
-import { useEffect, useMemo } from "react";
-import { CircleCheckIcon, CloudDownloadIcon, SquareIcon } from "lucide-react";
+import { useEffect, useMemo, useRef } from "react";
+import { CircleCheckIcon, CloudDownloadIcon, FolderDownIcon, PauseIcon, SendIcon, SquareIcon, ZapIcon } from "lucide-react";
 import { Button } from "@/components/ui/button";
 import { Popover, PopoverContent, PopoverTrigger } from "@/components/ui/popover";
 import { Progress } from "@/components/ui/progress";
@@ -18,6 +18,7 @@ import { measureOffline, resumeSavingOffline, startAutoSave, stopAutoSave, stopS
 import { DEFAULT_KOKORO_VOICE, KOKORO_VOICES } from "@/lib/tts/kokoro/voices";
 import { narrator } from "@/lib/tts/controller";
 import { nativeNarration } from "@/lib/tts/native/driver";
+import { formatBytes, sendToIPhone, useOnMac, usePackageStore } from "@/lib/tts/native/book-package";
 
 /**
  * Generates and stores the whole book's narration so it plays with no
@@ -40,6 +41,7 @@ export function OfflineButton({ bookId, index }: { bookId: string; index: Narrat
     return index.segments.map((_, i) => narrator.spokenFor(index, i, "web").spoken);
   }, [index, pronunciations]);
   const native = isNativeApp();
+  const onMac = useOnMac();
   const batteryKnown = usePowerStore((s) => s.supported);
 
   useEffect(() => {
@@ -85,6 +87,35 @@ export function OfflineButton({ bookId, index }: { bookId: string; index: Narrat
   const voiceName = KOKORO_VOICES.find((v) => v.id === voice)?.name ?? voice;
   // Rough time left: remaining audio divided by how much faster than real time this device generates.
   const remainingMinutes = speed ? ((1 - done / Math.max(1, total)) * index.totalWords) / WORDS_PER_MINUTE / speed : null;
+
+  if (native && onMac) {
+    return (
+      <Popover>
+        <Tooltip label={complete ? "Ready to send to your iPhone" : running ? `Preparing: ${pct}%` : "Prepare for your iPhone"}>
+          <PopoverTrigger asChild>
+            <Button variant="quiet" size={running ? "sm" : "icon"} aria-label="Offline narration" className={running ? "tabular-nums max-sm:size-9 max-sm:px-0" : undefined}>
+              {complete ? <CircleCheckIcon className="text-primary" /> : <CloudDownloadIcon />}
+              {running && <span className="hidden text-xs sm:inline">{pct}%</span>}
+            </Button>
+          </PopoverTrigger>
+        </Tooltip>
+        <PopoverContent align="end" className="w-80">
+          <MacPanel
+            bookId={bookId}
+            voiceName={voiceName}
+            done={done}
+            total={total}
+            complete={complete}
+            running={Boolean(running)}
+            preparing={Boolean(job?.preparing) && !paused}
+            held={held}
+            etaSeconds={job?.preparing ? job.etaSeconds : undefined}
+            speed={speed}
+          />
+        </PopoverContent>
+      </Popover>
+    );
+  }
 
   return (
     <Popover>
@@ -155,5 +186,113 @@ export function OfflineButton({ bookId, index }: { bookId: string; index: Narrat
         )}
       </PopoverContent>
     </Popover>
+  );
+}
+
+/**
+ * The iPhone app running on a Mac: prepare the whole book at full speed, then
+ * send it to the iPhone as one file (lib/tts/native/book-package.ts).
+ */
+function MacPanel({
+  bookId,
+  voiceName,
+  done,
+  total,
+  complete,
+  running,
+  preparing,
+  held,
+  etaSeconds,
+  speed,
+}: {
+  bookId: string;
+  voiceName: string;
+  done: number;
+  total: number;
+  complete: boolean;
+  running: boolean;
+  preparing: boolean;
+  held: string | null;
+  etaSeconds?: number;
+  speed?: number | null;
+}) {
+  const exporting = usePackageStore((s) => (s.exporting?.bookId === bookId ? s.exporting : null));
+  const last = usePackageStore((s) => (s.lastExport?.bookId === bookId ? s.lastExport : null));
+  const sendRef = useRef<HTMLButtonElement>(null);
+  const pct = total ? Math.round((done / total) * 100) : 0;
+  const active = preparing && running;
+  const exportPct = exporting?.total ? Math.round((exporting.done / exporting.total) * 100) : 0;
+
+  return (
+    <div>
+      <p className="text-sm font-medium">{complete ? "Ready to send to your iPhone" : active ? "Preparing this book" : held === "thermal" ? "Preparing is waiting" : "Prepare this book on your Mac"}</p>
+      <p className="mt-1 text-xs leading-relaxed text-muted-foreground">
+        {complete
+          ? `Every sentence is stored in ${voiceName}'s voice. Send the book to your iPhone with AirDrop, or save it to iCloud Drive and open it from the Files app there. It plays straight away, offline, with no work for the iPhone.`
+          : held === "thermal"
+            ? "Your Mac is very warm, so preparing rests until it cools down. It carries on by itself."
+            : active
+              ? "Keep this book open. Your Mac stays awake until it's done (the screen may still turn off)."
+              : `Your Mac makes every sentence in ${voiceName}'s voice at full speed, much faster than an iPhone. Then send the book to your iPhone, where it plays with no waiting and no battery spent on the voice.`}
+      </p>
+      <div className="mt-4 flex items-center gap-3">
+        <Progress value={pct} aria-label="Prepared" />
+        <span className="w-10 text-right text-xs text-muted-foreground tabular-nums">{pct}%</span>
+      </div>
+      {!complete && total > 0 && (
+        <p className="mt-2 text-xs text-muted-foreground tabular-nums" data-testid="prepare-status">
+          {done.toLocaleString()} of {total.toLocaleString()} sentences
+          {active ? (etaSeconds !== undefined && etaSeconds > 0 ? ` · about ${formatDuration(etaSeconds / 60)} left` : " · measuring speed…") : ""}
+          {active && speed ? ` · ${speed >= 10 ? Math.round(speed) : speed.toFixed(1)}× faster than listening` : ""}
+        </p>
+      )}
+      {!complete && held !== "thermal" && (
+        <div className="mt-4">
+          {active ? (
+            <Button variant="outline" size="sm" onClick={() => nativeNarration.stopPreparing(bookId)}>
+              <PauseIcon />
+              Pause
+            </Button>
+          ) : (
+            <Button size="sm" onClick={() => nativeNarration.prepareBook(bookId)}>
+              <ZapIcon />
+              {done > 0 ? "Continue preparing" : "Prepare whole book now"}
+            </Button>
+          )}
+        </div>
+      )}
+      {done > 0 && (
+        <div className="mt-4 border-t pt-4">
+          {!complete && (
+            <p className="mb-3 text-xs leading-relaxed text-muted-foreground">
+              {pct}% is prepared. If you send it now, your iPhone makes the rest itself as you listen.
+            </p>
+          )}
+          <div className="flex flex-wrap gap-2">
+            <Button
+              ref={sendRef}
+              size="sm"
+              variant={complete ? "default" : "outline"}
+              disabled={Boolean(exporting)}
+              onClick={() => void sendToIPhone(bookId, sendRef.current, "share")}
+            >
+              <SendIcon />
+              Send to iPhone
+            </Button>
+            <Button size="sm" variant="quiet" disabled={Boolean(exporting)} onClick={() => void sendToIPhone(bookId, null, "save")}>
+              <FolderDownIcon />
+              Save to a folder…
+            </Button>
+          </div>
+          {exporting ? (
+            <p className="mt-2 text-xs text-muted-foreground tabular-nums">Making the book file… {exportPct}%</p>
+          ) : last ? (
+            <p className="mt-2 truncate text-xs text-muted-foreground" title={last.name}>
+              {last.name} · {formatBytes(last.bytes)}
+            </p>
+          ) : null}
+        </div>
+      )}
+    </div>
   );
 }

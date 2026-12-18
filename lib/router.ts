@@ -16,7 +16,8 @@ import { useSyncExternalStore } from "react";
  */
 
 export type Route = { name: "library" } | { name: "book"; id: string } | { name: "edit"; id: string };
-export type Intent = { play?: boolean; isNew?: boolean };
+/** `prepare`: iPhone app on a Mac, start "Prepare whole book now" once the book is open. */
+export type Intent = { play?: boolean; isNew?: boolean; prepare?: boolean };
 
 let pendingIntent: Intent = {};
 

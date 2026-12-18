@@ -15,7 +15,13 @@
 // newer place, and "Copy diagnostics" including the native log. Energy: the
 // "Save the whole book in the background" setting reaches the native side,
 // saving that waits for the charger is shown and can be started anyway, and
-// the word highlight does no per-frame work.
+// the word highlight does no per-frame work. Prepare on the Mac, send to the
+// iPhone: on a "Mac" (the app reports isiOSAppOnMac) the library and the offline
+// popover offer "Prepare whole book now" (progress, time left, pause) and "Send
+// to iPhone" (the book file is written with the stored book, place, bookmarks
+// and pronunciations, then shared); on an "iPhone" "Import book" (and a file
+// arriving by AirDrop) adds the book, marked ready offline, its sentences keyed
+// exactly as on the Mac; a file the app can't use is refused with its message.
 //
 // What it can't check: anything in Swift. That needs Xcode and an iPhone.
 //
@@ -135,6 +141,15 @@ const MOCK = `
     policy: null,
     charging: true,
     forced: {},
+    // Prepare on the Mac / import on the iPhone.
+    onMac: !!window.__mockOnMac,
+    preparing: {},
+    prepTimer: null,
+    exports: [],
+    shared: [],
+    pending: [],
+    finished: [],
+    imported: {},
   });
   const persist = () =>
     sessionStorage.setItem(KEY, JSON.stringify({ places: M.places, autosavePaused: M.autosavePaused, continuePlaying: M.continuePlaying, model: M.model.status === "ready" ? M.model : undefined }));
@@ -146,8 +161,27 @@ const MOCK = `
     const total = new Set(b.texts).size;
     const paused = !!M.autosavePaused[b.bookId];
     const forced = !!M.forced[b.bookId];
-    const held = paused || M.done >= total ? null : !forced && M.policy === "never" ? "setting" : !forced && M.policy === "charging" && !M.charging ? "charger" : null;
-    return { bookId: b.bookId, done: Math.min(M.done, total), total, running: !paused && !held && M.done < total && M.model.status === "ready", paused, voice: M.voice, ...(held ? { held } : {}) };
+    const preparing = !!M.preparing[b.bookId] && M.done < total;
+    const held = paused || M.done >= total || preparing ? null : !forced && M.policy === "never" ? "setting" : !forced && M.policy === "charging" && !M.charging ? "charger" : null;
+    return { bookId: b.bookId, done: Math.min(M.done, total), total, running: !paused && !held && M.done < total && M.model.status === "ready", paused, voice: M.voice, ...(held ? { held } : {}), ...(preparing ? { preparing: true, etaSeconds: (total - M.done) * 30 } : {}) };
+  };
+  // "Prepare whole book now": one sentence every 150 ms, playing or not, until the book is done.
+  const prepRun = () => {
+    clearInterval(M.prepTimer);
+    M.prepTimer = setInterval(() => {
+      const o = offline();
+      if (!o || !M.preparing[o.bookId] || M.autosavePaused[o.bookId]) { clearInterval(M.prepTimer); return; }
+      if (M.model.status !== "ready") return;
+      M.done = Math.min(o.total, M.done + 1);
+      if (M.done >= o.total) { delete M.preparing[o.bookId]; clearInterval(M.prepTimer); }
+      emit("offline", offline());
+    }, 150);
+  };
+  // A .narratebook unpacked natively (picker or AirDrop): waits in "pending" until the page takes it.
+  const unpack = (pkg) => {
+    M.imported[pkg.bookId] = true;
+    M.pending.push({ bookId: pkg.bookId, title: pkg.title, voice: pkg.voice, clips: pkg.clips, bytes: pkg.bytes, manifest: pkg.manifest, book: pkg.book, extras: pkg.extras });
+    return { bookId: pkg.bookId, title: pkg.title, voice: pkg.voice, clips: pkg.clips, bytes: pkg.bytes };
   };
   const loadModel = () => {
     if (M.model.status === "downloading" || M.model.status === "warming" || M.model.status === "ready") return;
@@ -211,6 +245,9 @@ const MOCK = `
       if (M.book && M.book.bookId === o.bookId && M.book.texts.join("|") === o.texts.join("|")) return snap();
       stopClock();
       M.book = o; M.voice = o.voice; M.rate = o.rate; M.pos = 0; M.done = 0;
+      // An imported book: every sentence is stored already (the clips are keyed by these texts).
+      if (M.imported[o.bookId]) M.done = new Set(o.texts).size;
+      if (M.preparing[o.bookId]) setTimeout(prepRun, 0);
       const p = M.places[o.bookId];
       M.index = p && p.t > o.startUpdatedAt ? p.i : o.startIndex;
       M.state = "idle";
@@ -248,6 +285,37 @@ const MOCK = `
       const per = Math.max(1, Math.round((d * 40) / ids.length));
       return { timing: { v: 1, sr: 24000, parts: [{ at: 0, spf: (d * 24000) / (per * ids.length), ids, dur: ids.map(() => per) }] } };
     },
+    platformInfo() { return { onMac: M.onMac, appVersion: "1.0 (1)", packageFormat: 1 }; },
+    prepareBook(o) { M.preparing[o.bookId] = true; delete M.autosavePaused[o.bookId]; persist(); if (M.book && M.book.bookId === o.bookId) prepRun(); const off = offline(); if (off) emit("offline", off); return off || { bookId: o.bookId, done: 0, total: 0, running: false, paused: false, voice: M.voice, preparing: true }; },
+    stopPreparing(o) { delete M.preparing[o.bookId]; M.autosavePaused[o.bookId] = true; clearInterval(M.prepTimer); persist(); const off = offline(); if (off) emit("offline", off); return off || { bookId: o.bookId, done: 0, total: 0, running: false, paused: true, voice: M.voice }; },
+    exportBook(o) {
+      if (!o.bookId || !o.book) throw new Error("exportBook needs bookId and book");
+      const total = M.book && M.book.bookId === o.bookId ? new Set(M.book.texts).size : undefined;
+      if (!M.done) throw new Error("Nothing has been prepared for this book yet in this voice. Prepare it first, then send it.");
+      M.exports.push(o);
+      const name = o.title.replace(/[\\/:?%*|"<>]/g, " ").trim() + ".narratebook";
+      return new Promise((r) => {
+        let k = 0;
+        const t = setInterval(() => {
+          k += 10;
+          emit("export", { bookId: o.bookId, done: Math.min(k, M.done), total: M.done });
+          if (k >= M.done) { clearInterval(t); r({ path: "/tmp/Narrate exports/" + name, name, bytes: 1234567, clips: M.done, voice: o.voice, ...(total ? { sentences: total, prepared: M.done } : {}) }); }
+        }, 40);
+      });
+    },
+    shareExport(o) { M.shared.push(o); return { completed: true, activity: o.mode === "save" ? "save" : "com.apple.UIKit.activity.AirDrop" }; },
+    importBook() {
+      if (window.__mockImportError) return Promise.reject(new Error(window.__mockImportError));
+      const pkg = window.__mockPackage;
+      if (!pkg) return { cancelled: true };
+      return new Promise((r) => {
+        emit("import", { name: pkg.name, done: 0, total: 0 });
+        setTimeout(() => { emit("import", { name: pkg.name, done: 40, total: 97 }); }, 100);
+        setTimeout(() => { const summary = unpack(pkg); emit("imported", summary); r(summary); }, 250);
+      });
+    },
+    takeImportedBooks() { return { books: M.pending.slice() }; },
+    finishImport(o) { M.pending = M.pending.filter((p) => p.bookId !== o.bookId); M.finished.push(o.bookId); return {}; },
     diagnostics() { return { text: "Native app\\n  (stand-in used by the contract test)\\n\\nNative events (last 1, oldest first)\\n  test  app-start" }; },
     removeListener() { return {}; },
     removeAllListeners() { M.listeners = {}; return {}; },
@@ -255,6 +323,8 @@ const MOCK = `
   // Lock-screen style commands that start on the native side.
   M.remotePause = () => pause();
   M.remotePlay = () => play();
+  // A book file arriving by AirDrop / "Open in Narrate" (natively: Capacitor's open-URL notification).
+  M.airdrop = (pkg) => { const summary = unpack(pkg); emit("imported", summary); };
   // The charger is plugged in or out (natively this comes from UIDevice battery notifications).
   M.setCharging = (c) => { M.charging = c; const off = offline(); if (off) emit("offline", off); };
   const methods = Object.keys(H).map((name) => ({ name, rtype: "promise" }));
@@ -273,6 +343,146 @@ const MOCK = `
   };
 })();
 `;
+
+// ── Prepare on the Mac, send to the iPhone ──────────────────────────────────
+// Both windows are iPhone-sized: an iPhone-only app runs in a fixed iPhone-size window on a Mac too.
+async function newAppPage(init, viewport = { width: 393, height: 852 }) {
+  const ctx = await browser.newContext({ serviceWorkers: "block", viewport });
+  for (const [fn, arg] of init) await ctx.addInitScript(fn, arg);
+  await ctx.addInitScript(MOCK);
+  const p = await ctx.newPage();
+  p.on("pageerror", (e) => pageErrors.push(String(e)));
+  p.on("console", (m) => m.type() === "error" && !/Failed to load resource/.test(m.text()) && pageErrors.push(m.text()));
+  p.on("response", (r) => r.status() === 404 && missing.add(new URL(r.url()).pathname));
+  return { ctx, p };
+}
+
+async function macToIPhone() {
+  // The Mac: the same app ("Designed for iPhone"), with one pronunciation of its own.
+  const { ctx: macCtx, p: mac } = await newAppPage([
+    [() => { window.__mockOnMac = true; }],
+    [() => { if (!localStorage.getItem("narrate-pronunciations")) localStorage.setItem("narrate-pronunciations", JSON.stringify({ state: { entries: [{ word: "harbor", say: "har-ber" }] }, version: 1 })); }],
+  ]);
+  const mev = (fn, arg) => mac.evaluate(fn, arg);
+  const mcalls = (m) => mev((m) => window.__native.calls.filter((c) => c.method === m), m);
+  await mac.goto(BASE);
+  await mac.waitForSelector('input[type="file"]', { state: "attached" });
+  await waitFor(async () => (await mcalls("platformInfo")).length > 0, 5000, "platformInfo on the Mac");
+  await waitFor(async () => (await mev(() => window.__native.model.status)) === "ready", 5000, "Mac model ready");
+  await mac.setInputFiles('input[type="file"]', await makePdf());
+  await waitFor(async () => /^#edit-/.test(await mev(() => location.hash)), 30000, "Mac import");
+  const macBookId = (await mev(() => location.hash)).replace("#edit-", "");
+  await mev(() => (location.hash = ""));
+  await mac.waitForSelector("text=Library");
+  const macImportButtons = await mac.getByRole("button", { name: "Import book" }).count();
+  await mac.getByRole("button", { name: /More actions for/ }).first().click();
+  const menu = await mac.getByRole("menu").innerText();
+  check("Mac: the book's menu offers “Prepare whole book now” and “Send to iPhone” (and no Import book)", /Prepare whole book now/.test(menu) && /Send to iPhone/.test(menu) && macImportButtons === 0, menu.split("\n").filter(Boolean));
+  await mac.getByRole("menuitem", { name: "Prepare whole book now" }).click();
+  await mac.waitForSelector("[data-seg]");
+  await waitFor(async () => (await mcalls("prepareBook")).length > 0, 5000, "prepareBook");
+  const order = await mev(() => window.__native.calls.map((c) => c.method).filter((m) => m === "loadBook" || m === "prepareBook"));
+  check("Mac: it opens the book and starts preparing it natively (after the book is handed over)", order[0] === "loadBook" && order.includes("prepareBook"), order);
+
+  await mac.click('button[aria-label="Offline narration"]');
+  const panel = mac.locator("[data-radix-popper-content-wrapper]");
+  await panel.getByText("Preparing this book").waitFor({ timeout: 5000 });
+  await waitFor(async () => /about .* left/.test(await panel.getByTestId("prepare-status").innerText().catch(() => "")), 5000, "time left");
+  const status = await panel.getByTestId("prepare-status").innerText();
+  check("Mac: the popover shows preparing progress and the time left", /\d+ of \d+ sentences · about .* left/.test(status), status);
+  await panel.getByRole("button", { name: "Pause" }).click();
+  await waitFor(async () => (await mcalls("stopPreparing")).length > 0, 3000, "stopPreparing");
+  const doneAtPause = await mev(() => window.__native.done);
+  await sleep(500);
+  await panel.getByRole("button", { name: "Continue preparing" }).waitFor({ timeout: 3000 });
+  check("Mac: Pause stops preparing and offers to continue", (await mev(() => window.__native.done)) === doneAtPause, { doneAtPause });
+  await panel.getByRole("button", { name: "Continue preparing" }).click();
+  await panel.getByText("Ready to send to your iPhone").waitFor({ timeout: 20000 });
+  check("Mac: preparing finishes the whole book", true, await mev(() => ({ done: window.__native.done, total: new Set(window.__native.book.texts).size })));
+  // Layout: the Mac window (iPhone size), and wider in case it is ever made resizable.
+  await mac.screenshot({ path: path.join(OUT, "mac-prepared-393.png") });
+  for (const width of [1000, 1400]) {
+    await mac.setViewportSize({ width, height: 900 });
+    await sleep(400);
+    await mac.screenshot({ path: path.join(OUT, `mac-prepared-${width}.png`) });
+  }
+  // Move the place to sentence 10 (it travels with the book).
+  await mac.keyboard.press("Escape");
+  await mac.click('[data-seg="10"]');
+  await waitFor(async () => (await mev((id) => JSON.parse(localStorage.getItem("narrate-progress") ?? "{}").state?.progress?.[id]?.position?.segment, macBookId)) === 10, 3000, "Mac place saved");
+  await mac.click('button[aria-label="Offline narration"]');
+
+  await panel.getByRole("button", { name: "Send to iPhone" }).click();
+  await waitFor(async () => (await mev(() => window.__native.shared.length)) > 0, 5000, "shareExport");
+  const exported = (await mev(() => window.__native.exports))[0];
+  const shared = (await mev(() => window.__native.shared))[0];
+  const storedBook = await mev(async (id) => {
+    const req = indexedDB.open("narrate");
+    const db = await new Promise((r) => (req.onsuccess = () => r(req.result)));
+    const tx = db.transaction("books").objectStore("books").get(id);
+    return new Promise((r) => (tx.onsuccess = () => r(tx.result)));
+  }, macBookId);
+  const book = JSON.parse(exported.book);
+  const extras = JSON.parse(exported.extras);
+  check(
+    "Mac: “Send to iPhone” writes the book file with the stored book, its place and pronunciations, then opens the share sheet",
+    exported.bookId === macBookId && JSON.stringify(book) === JSON.stringify(storedBook) && extras.pronunciations?.some((e) => e.word === "harbor") && typeof extras.pronunciationVersion === "string" && extras.progress?.position?.segment === 10 && shared.mode === "share" && shared.anchor?.width > 0,
+    { voice: exported.voice, title: exported.title, extras: Object.keys(extras), share: { mode: shared.mode, anchor: Boolean(shared.anchor) } },
+  );
+  await panel.getByText(/\.narratebook · 1 MB/).waitFor({ timeout: 3000 });
+  await panel.getByRole("button", { name: "Save to a folder…" }).click();
+  await waitFor(async () => (await mev(() => window.__native.shared.length)) > 1, 3000, "save panel");
+  check("Mac: the file and its size are shown; “Save to a folder…” reuses it in the save panel", (await mev(() => window.__native.exports.length)) === 1 && (await mev(() => window.__native.shared[1].mode)) === "save");
+  const macTexts = (await mcalls("loadBook"))[0].options.texts;
+  await macCtx.close();
+
+  // The iPhone: a fresh app with an empty library. The "file" is what the Mac wrote.
+  const pkg = { name: exported.title + ".narratebook", bookId: macBookId, title: exported.title, voice: exported.voice, clips: new Set(macTexts).size, bytes: 1234567, manifest: JSON.stringify({ format: "narratebook", formatVersion: 1 }), book: exported.book, extras: exported.extras };
+  const { ctx: phoneCtx, p: phone } = await newAppPage([[(p) => { window.__mockPackage = p; }, pkg]]);
+  const pev = (fn, arg) => phone.evaluate(fn, arg);
+  const pcalls = (m) => pev((m) => window.__native.calls.filter((c) => c.method === m), m);
+  await phone.goto(BASE);
+  await phone.getByRole("button", { name: "Import book" }).waitFor({ timeout: 5000 });
+  check("iPhone: the library offers “Import book” (no Mac-only actions)", (await phone.getByText("Prepare whole book now").count()) === 0);
+  await phone.getByRole("button", { name: "Import book" }).click();
+  await phone.getByText(/is ready to listen offline/).waitFor({ timeout: 5000 });
+  await waitFor(async () => (await pcalls("finishImport")).length > 0, 3000, "finishImport");
+  const pron = await pev(() => JSON.parse(localStorage.getItem("narrate-pronunciations") ?? "{}").state?.entries ?? []);
+  const badge = await phone.getByText("Ready to listen offline").count();
+  check(
+    "iPhone: “Import book” adds the book to the library, ready offline, with the Mac's pronunciations",
+    (await phone.getByRole("heading", { name: exported.title }).count()) > 0 && badge > 0 && pron.some((e) => e.word === "harbor") && (await pcalls("finishImport"))[0].options.bookId === macBookId,
+    { badge, pronunciations: pron.map((e) => e.word) },
+  );
+  await phone.screenshot({ path: path.join(OUT, "iphone-imported-library.png") });
+  await pev((id) => (location.hash = `#book-${id}`), macBookId);
+  await phone.waitForSelector("[data-seg]");
+  await waitFor(async () => (await pcalls("loadBook")).length > 0, 5000, "iPhone loadBook");
+  const phoneTexts = (await pcalls("loadBook"))[0].options.texts;
+  check("iPhone: the imported book reads exactly the Mac's sentences (so every stored clip is found)", JSON.stringify(phoneTexts) === JSON.stringify(macTexts), { sentences: phoneTexts.length });
+  check("iPhone: it opens at the place it had on the Mac", (await pcalls("loadBook"))[0].options.startIndex === 10, (await pcalls("loadBook"))[0].options.startIndex);
+  await phone.click('button[aria-label="Offline narration"]');
+  await phone.locator("[data-radix-popper-content-wrapper]").getByText("Ready to listen offline").waitFor({ timeout: 5000 });
+  await phone.screenshot({ path: path.join(OUT, "iphone-imported-reader.png") });
+  check("iPhone: the offline popover says “Ready to listen offline” (nothing to generate)", true);
+  await phone.keyboard.press("Escape");
+
+  // AirDrop / "Open in Narrate": the app gets the file and tells the page.
+  const second = { ...pkg, bookId: "0f0f0f0f-aaaa-4bbb-8ccc-123456789abc", title: "A second book", book: JSON.stringify({ ...JSON.parse(pkg.book), id: "0f0f0f0f-aaaa-4bbb-8ccc-123456789abc", title: "A second book" }) };
+  await pev(() => (location.hash = ""));
+  await phone.waitForSelector("text=Library");
+  await pev((p) => window.__native.airdrop(p), second);
+  await phone.getByRole("heading", { name: "A second book" }).waitFor({ timeout: 5000 });
+  check("iPhone: a book file arriving by AirDrop is added by itself", (await pcalls("finishImport")).some((c) => c.options.bookId === second.bookId));
+
+  // A file this app can't use: refused with a plain message.
+  const refusal = "This book was made by a newer version of Narrate. Update Narrate on this iPhone (run it from Xcode again), then import it.";
+  await pev((m) => (window.__mockImportError = m), refusal);
+  await phone.getByRole("button", { name: "Import book" }).click();
+  await phone.getByText("Couldn't import this book").waitFor({ timeout: 5000 });
+  check("iPhone: an incompatible file is refused with a plain message", (await phone.getByText(refusal).count()) > 0);
+  await phoneCtx.close();
+}
 
 const browser = await chromium.launch();
 const context = await browser.newContext({ serviceWorkers: "block", viewport: { width: 1280, height: 900 } });
@@ -500,6 +710,8 @@ try {
   await page.click('button[aria-label="Play"]');
   const fellBack = await waitFor(async () => (await page.getByText("Using your device's voice for now").count()) > 0, 6000, "fallback toast").catch(() => false);
   check("if the native model can't load, narration falls back to the device voice", Boolean(fellBack));
+
+  await macToIPhone();
 
   check("no page errors", pageErrors.length === 0, pageErrors.slice(0, 3));
   // The app asks for /api/config to detect a server; in the app (as on GitHub Pages) there is none.

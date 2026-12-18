@@ -1,7 +1,7 @@
 "use client";
 
 import { useCallback, useEffect, useRef, useState } from "react";
-import { FileUpIcon, PlayIcon, PlusIcon, Settings2Icon } from "lucide-react";
+import { FileUpIcon, PackageOpenIcon, PlayIcon, PlusIcon, Settings2Icon } from "lucide-react";
 import { toast } from "sonner";
 import { Logo } from "@/components/brand/logo";
 import { SettingsDialog } from "@/components/settings/settings-dialog";
@@ -13,6 +13,7 @@ import { deleteBook } from "@/lib/storage/db";
 import { deleteRemoteBook, useSyncStore } from "@/lib/sync/cloud";
 import { deleteBookClips } from "@/lib/tts/kokoro/clip-cache";
 import { nativeNarration } from "@/lib/tts/native/driver";
+import { importBookFile, useCanImport, useOnMac } from "@/lib/tts/native/book-package";
 import { useLibraryStore } from "@/lib/store/library-store";
 import { useProgressStore } from "@/lib/store/progress-store";
 import { formatDuration, WORDS_PER_MINUTE } from "@/lib/text/narration";
@@ -37,6 +38,10 @@ export function LibraryView() {
   const [dragging, setDragging] = useState(false);
   const [settingsOpen, setSettingsOpen] = useState(false);
   const syncing = useSyncStore((s) => s.status === "synced" || s.status === "syncing");
+  // iPhone app: books prepared on the Mac arrive as .narratebook files.
+  const canImport = useCanImport();
+  const onMac = useOnMac();
+  const importButton = canImport && !onMac;
 
   const choose = useCallback(() => inputRef.current?.click(), []);
 
@@ -136,6 +141,12 @@ export function LibraryView() {
                   Choose a PDF
                 </Button>
                 <span className="text-sm text-muted-foreground">or drop one anywhere on this page</span>
+                {importButton && (
+                  <Button size="lg" variant="outline" onClick={() => void importBookFile()}>
+                    <PackageOpenIcon />
+                    Import book
+                  </Button>
+                )}
               </div>
             </div>
             <DemoPassage />
@@ -166,15 +177,23 @@ export function LibraryView() {
                   Library
                   <span className="ml-2 font-sans text-sm font-normal text-muted-foreground tabular-nums">{books.length}</span>
                 </h2>
-                <Button variant="outline" size="sm" onClick={choose}>
-                  <PlusIcon />
-                  Add a PDF
-                </Button>
+                <div className="flex items-center gap-2">
+                  {importButton && (
+                    <Button variant="quiet" size="sm" onClick={() => void importBookFile()}>
+                      <PackageOpenIcon />
+                      Import book
+                    </Button>
+                  )}
+                  <Button variant="outline" size="sm" onClick={choose}>
+                    <PlusIcon />
+                    Add a PDF
+                  </Button>
+                </div>
               </div>
               <ul className="grid grid-cols-2 gap-x-6 gap-y-10 sm:grid-cols-3 md:grid-cols-4 lg:grid-cols-5">
                 {books.map((b) => (
                   <li key={b.id}>
-                    <BookCard book={b} progress={progress[b.id]} onDelete={() => void remove(b.id, b.title)} />
+                    <BookCard book={b} progress={progress[b.id]} onDelete={() => void remove(b.id, b.title)} onMac={onMac} />
                   </li>
                 ))}
               </ul>

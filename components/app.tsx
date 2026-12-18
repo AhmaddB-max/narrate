@@ -11,6 +11,7 @@ import { useSettingsStore } from "@/lib/store/settings-store";
 import { PROVIDERS } from "@/lib/tts/registry";
 import { startCloudSync } from "@/lib/sync/cloud";
 import { nativeNarration } from "@/lib/tts/native/driver";
+import { startBookPackages } from "@/lib/tts/native/book-package";
 
 /** The whole app: one page, views chosen by the URL hash. */
 export function App() {
@@ -22,6 +23,8 @@ export function App() {
       const s = useSettingsStore.getState();
       nativeNarration.setRouting(s.narratorDevice === "cpu" ? "cpu" : "auto");
       if (s.provider === "kokoro") nativeNarration.prepareModel();
+      // Books sent from the Mac (AirDrop, Files, Import book), and the Mac-only actions.
+      startBookPackages();
     }
     void startCloudSync();
     // Make sure the selected voice engine exists where this copy is running

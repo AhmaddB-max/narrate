@@ -79,6 +79,22 @@ final class ClipStore {
         return set
     }
 
+    /// A sentence the voice found nothing to say in (a lone dash, a stray symbol): an empty
+    /// `<hash>.skip` marker, so it counts as done (and is sent with the book) instead of being
+    /// tried again every time the book is opened.
+    func markSkipped(book: String, voice: String, hash: String) {
+        let dir = folder(book: book, voice: voice)
+        try? FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        try? Data().write(to: dir.appendingPathComponent(hash + ".skip"), options: .atomic)
+    }
+
+    /// Hashes of the sentences marked as having nothing to say (see `markSkipped`).
+    func skippedHashes(book: String, voice: String) -> Set<String> {
+        let dir = folder(book: book, voice: voice)
+        guard let names = try? FileManager.default.contentsOfDirectory(atPath: dir.path) else { return [] }
+        return Set(names.filter { $0.hasSuffix(".skip") }.map { String($0.dropLast(5)) })
+    }
+
     /// Store a generated sentence. AAC normally; uncompressed 16-bit if the AAC encoder
     /// refuses (larger, but always works). Writes to a temporary file first, then moves
     /// it into place, so a half-written clip is never mistaken for a finished one.
