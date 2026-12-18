@@ -1,11 +1,14 @@
 "use client";
 
 import { logDiag } from "@/lib/diagnostics";
+import { isAppleMobile } from "@/lib/platform/webkit";
 import { sharedAudio } from "../audio-element";
 import type { ContinuousCallbacks, ContinuousHandle, ContinuousHealth, ContinuousSource, SpeakOptions } from "../types";
-import { estimateWords, wordAt, wordTimes, type ClipTiming, type WordTime } from "../timing";
+import { noteBurst, registerEnergyProbe, setListening } from "../energy";
+import { bufferTargets, Hysteresis, type BufferTargets } from "../power-policy";
+import { estimateWords, nextWordChange, wordAt, wordTimes, type ClipTiming, type WordTime } from "../timing";
 import { clipKey, deleteClip, getTiming } from "./clip-cache";
-import { PRIORITY, promote, synthesize } from "./engine";
+import { currentStrain, PRIORITY, promote, synthesize } from "./engine";
 import { parseMp3, silence, type Mp3Clip } from "./mp3";
 
 /**
@@ -18,15 +21,19 @@ import { parseMp3, silence, type Mp3Clip } from "./mp3";
  * itself for a minute or more; the next chunk is started from the audio
  * element's own `ended` event, synchronously, from clips already in memory.
  *
- * Read-ahead is measured in listening time: the player keeps several minutes
- * of sentences generated and loaded ahead of the playhead (more while the page
- * is hidden, so a locked phone has plenty to play from memory).
+ * Read-ahead is measured in listening time and works in bursts (see
+ * ../power-policy.ts): fill up to about four minutes ahead of the playhead,
+ * then generate nothing until it drops below a minute and a half, then refill
+ * in one go, so the chip rests most of the time. More is kept while the page
+ * is hidden, so a locked phone has plenty to play from memory.
+ *
+ * The word highlight wakes once per word (a timer set for the next word's
+ * start), not on every screen refresh, and not at all while the page is
+ * hidden.
  */
 
 /** Longest chunk while the page is visible / hidden (seconds of audio). */
 const CHUNK_SECS = { visible: 90, hidden: 900 } as const;
-/** Read-ahead target in seconds of listening (scaled by speed). */
-const READ_AHEAD_SECS = { visible: 200, hidden: 900 } as const;
 /** Sentences being fetched or generated at once for read-ahead. */
 const MAX_OUTSTANDING = 3;
 /** Rough speaking rate for planning sentences not generated yet. */
@@ -114,6 +121,8 @@ export function readAheadSatisfied(): boolean {
   return !active || active.readAheadSatisfied();
 }
 
+registerEnergyProbe("player", () => (active ? active.bufferInfo() : null));
+
 let bridgeUrl: string | null = null;
 /** One second of silence, looped while we wait for a sentence, so the audio session stays alive. */
 function bridge(): string {
@@ -159,8 +168,10 @@ export class ContinuousSession implements ContinuousHandle {
   private hasPlayed = false;
   private bridging = false;
   private wordShown = -1;
-  /** Animation frame that follows the playhead between `timeupdate` events (4 per second is too coarse for words). */
-  private raf = 0;
+  /** Timer for the next word (`timeupdate` comes only ~4 times a second, too coarse for words). */
+  private wordTimer: ReturnType<typeof setTimeout> | null = null;
+  /** Burst-then-rest read-ahead. */
+  private readonly hyst = new Hysteresis();
   private ignorePauseUntil = 0;
   private errors = 0;
   private readonly outstanding = new Set<number>();
@@ -194,6 +205,7 @@ export class ContinuousSession implements ContinuousHandle {
     if (this.mode === "stopped") return;
     this.mode = "stopped";
     this.stopFollowing();
+    setListening(false);
     this.detach();
     this.audio.pause();
     this.audio.loop = false;
@@ -218,6 +230,7 @@ export class ContinuousSession implements ContinuousHandle {
     this.audio.defaultPlaybackRate = rate;
     this.audio.playbackRate = rate;
     this.fill();
+    this.onTime(); // the next word comes sooner or later now
     return true;
   }
 
@@ -280,6 +293,8 @@ export class ContinuousSession implements ContinuousHandle {
     if (this.mode === "stopped") return;
     if (this.cursor >= this.src.count) {
       this.mode = "ended";
+      this.stopFollowing();
+      setListening(false);
       this.detach();
       if (this.bridging) this.audio.pause();
       this.cb.onEnd();
@@ -342,24 +357,25 @@ export class ContinuousSession implements ContinuousHandle {
       this.cb.onSegment(first);
     }
     this.wordShown = -1;
-    this.follow();
+    this.onTime();
   }
 
-  /** Follow the playhead every frame while the page is visible, so each word lights up as it's said. */
-  private follow() {
-    if (this.raf || typeof requestAnimationFrame === "undefined") return;
-    const step = () => {
-      this.raf = 0;
-      if (this.mode !== "playing" || this.hidden()) return;
+  /** Wake again when the highlight should next change (only while visible and playing). */
+  private scheduleWord(inSecs: number | null) {
+    this.stopFollowing();
+    if (inSecs === null || this.mode !== "playing" || this.hidden() || this.audio.paused) return;
+    const rate = Math.max(0.25, this.audio.playbackRate || this.opts.rate);
+    // At most a second apart, so a playhead that jumps or drifts is caught.
+    const ms = Math.min(1000, Math.max(15, (inSecs / rate) * 1000));
+    this.wordTimer = setTimeout(() => {
+      this.wordTimer = null;
       this.onTime();
-      this.raf = requestAnimationFrame(step);
-    };
-    this.raf = requestAnimationFrame(step);
+    }, ms);
   }
 
   private stopFollowing() {
-    if (this.raf) cancelAnimationFrame(this.raf);
-    this.raf = 0;
+    if (this.wordTimer) clearTimeout(this.wordTimer);
+    this.wordTimer = null;
   }
 
   /** Word times for a sentence: from Kokoro's durations when the clip has them, else estimated. */
@@ -382,6 +398,7 @@ export class ContinuousSession implements ContinuousHandle {
 
   private wait() {
     this.stopFollowing();
+    setListening(false);
     if (this.mode !== "waiting") {
       if (this.hasPlayed) logDiag("underrun", "Ran out of prepared narration", { at: this.cursor });
       this.mode = "waiting";
@@ -448,10 +465,50 @@ export class ContinuousSession implements ContinuousHandle {
     );
   }
 
-  /** Keep enough narration prepared ahead of the playhead. */
+  private targets(): BufferTargets {
+    return bufferTargets({ hidden: this.hidden(), strain: currentStrain(), suspendsWhenLocked: isAppleMobile() });
+  }
+
+  /**
+   * Listening time (seconds, at the current speed) that's ready to play from
+   * the playhead on: the rest of the chunk plus the sentences in memory after
+   * it, up to the first one that isn't. `toEnd` when that reaches the book's end.
+   */
+  private buffered(limit: number): { secs: number; toEnd: boolean } {
+    const rate = Math.max(0.25, this.opts.rate);
+    let ahead = this.chunk && this.mode === "playing" ? Math.max(0, this.chunk.duration - this.audio.currentTime) : 0;
+    let i = this.cursor;
+    for (; i < this.src.count && ahead / rate < limit; i++) {
+      const clip = memory.get(this.key(i));
+      if (!clip) return { secs: ahead / rate, toEnd: false };
+      ahead += clip.seconds + this.src.pauseAfterMs(i) / 1000;
+    }
+    return { secs: ahead / rate, toEnd: i >= this.src.count };
+  }
+
+  bufferInfo() {
+    const t = this.targets();
+    const b = this.buffered(t.high + 30);
+    return { bufferSecs: Math.round(b.secs), toEnd: b.toEnd, refilling: this.hyst.refilling, high: t.high, low: t.low, mode: this.mode };
+  }
+
+  /**
+   * Keep narration prepared ahead of the playhead, in bursts: once the
+   * high-water mark is reached nothing more is generated until what's ready
+   * drops below the low-water mark. The sentence about to play never waits.
+   */
   private fill() {
     if (this.mode === "stopped" || this.mode === "ended") return;
-    const target = (this.hidden() ? READ_AHEAD_SECS.hidden : READ_AHEAD_SECS.visible) * Math.max(1, this.opts.rate);
+    const t = this.targets();
+    const b = this.buffered(t.high + 1);
+    const change = this.hyst.update(b.toEnd ? Infinity : b.secs, t);
+    if (change) {
+      noteBurst(change, b.secs);
+      logDiag(change === "full" ? "readahead-full" : "readahead-refill", undefined, { bufferSecs: Math.round(b.secs), high: t.high, low: t.low, at: this.current });
+    }
+    if (this.mode === "waiting") this.request(this.cursor, PRIORITY.now);
+    if (!this.hyst.refilling) return;
+    const target = t.high * Math.max(0.25, this.opts.rate);
     let ahead = this.chunk && this.mode === "playing" ? Math.max(0, this.chunk.duration - this.audio.currentTime) : 0;
     let busy = this.outstanding.size;
     for (let i = this.cursor; i < this.src.count && ahead < target; i++) {
@@ -470,18 +527,11 @@ export class ContinuousSession implements ContinuousHandle {
     }
   }
 
-  /** Is the read-ahead full (so background saving may use the voice)? */
+  /** Is the read-ahead in hand (resting between bursts), so background saving may use the voice? */
   readAheadSatisfied(): boolean {
     if (this.mode !== "playing" && this.mode !== "waiting") return true;
     if (this.mode === "waiting" || this.outstanding.size > 0) return false;
-    const target = READ_AHEAD_SECS.visible * Math.max(1, this.opts.rate) * 0.9;
-    let ahead = this.chunk ? Math.max(0, this.chunk.duration - this.audio.currentTime) : 0;
-    for (let i = this.cursor; i < this.src.count && ahead < target; i++) {
-      const clip = memory.get(this.key(i));
-      if (!clip) return false;
-      ahead += clip.seconds + this.src.pauseAfterMs(i) / 1000;
-    }
-    return true;
+    return !this.hyst.refilling;
   }
 
   // ── Audio element events ──────────────────────────────────────────────────
@@ -489,6 +539,7 @@ export class ContinuousSession implements ContinuousHandle {
   private onTime = () => {
     if (this.mode !== "playing" || !this.chunk) return;
     const t = this.audio.currentTime;
+    const hidden = this.hidden();
     if (Math.abs(t - this.lastTime) > 0.02) {
       this.progressAt = performance.now();
       this.errors = 0;
@@ -506,15 +557,21 @@ export class ContinuousSession implements ContinuousHandle {
       this.cb.onSegment(e.index);
       this.fill();
     }
+    // Hidden or locked: nobody sees the words; only the sentence is followed (from `timeupdate`).
+    if (hidden) return this.stopFollowing();
     if (t >= e.end) {
       if (this.wordShown !== -2) {
         this.wordShown = -2;
         this.cb.onWordClear();
       }
+      this.scheduleWord(k < entries.length - 1 ? e.next - t : null);
       return;
     }
     const times = this.wordsFor(e);
     const w = wordAt(times, t - e.start);
+    const next = nextWordChange(times, t - e.start);
+    // Next wake-up: the next word, else the end of this sentence's speech.
+    this.scheduleWord((next === null ? e.end - e.start : next) - (t - e.start));
     if (w < 0 || w === this.wordShown) return;
     this.wordShown = w;
     const word = times[w];
@@ -531,7 +588,8 @@ export class ContinuousSession implements ContinuousHandle {
 
   private onPlayingEvent = () => {
     if (this.mode !== "playing") return;
-    this.follow();
+    setListening(true);
+    this.onTime();
     this.hasPlayed = true;
     this.cb.onPlaying();
   };
@@ -539,6 +597,8 @@ export class ContinuousSession implements ContinuousHandle {
   private onPause = () => {
     const a = this.audio;
     if (this.mode === "stopped" || this.mode === "ended" || a.ended || !a.paused) return;
+    setListening(false);
+    this.stopFollowing();
     if (performance.now() < this.ignorePauseUntil) return;
     logDiag("external-pause", undefined, { hidden: this.hidden(), mode: this.mode, at: this.current });
     this.cb.onExternalPause();
@@ -560,6 +620,8 @@ export class ContinuousSession implements ContinuousHandle {
 
   private onVisibility = () => {
     this.fill();
-    if (!this.hidden() && this.mode === "playing") this.follow();
+    // Back on screen: catch the highlight up at once (and start following words again).
+    if (this.mode === "playing") this.onTime();
+    else this.stopFollowing();
   };
 }

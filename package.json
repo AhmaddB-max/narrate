@@ -13,6 +13,7 @@
     "test:pipeline": "tsx scripts/test-pipeline.ts",
     "test:text": "tsx scripts/test-text.ts",
     "test:speech": "tsx scripts/test-speech.ts",
+    "test:power": "tsx scripts/test-power.ts",
     "phone": "node scripts/serve-lan.mjs",
     "build:hosted": "vite build --config vite.config.mts && node scripts/postbuild-hosted.mjs",
     "preview:hosted": "vite preview --config vite.config.mts --port 4173",

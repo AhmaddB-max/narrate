@@ -5,12 +5,15 @@
  * `build:pwa-fake` build (see vite.config.mts).
  */
 import { diagnosticsReport } from "@/lib/diagnostics";
+import { usePowerStore } from "@/lib/platform/battery";
 import { usePlayerStore } from "@/lib/store/player-store";
 import { useSettingsStore } from "@/lib/store/settings-store";
 import { sharedAudio } from "@/lib/tts/audio-element";
 import { narrator } from "@/lib/tts/controller";
 import { useKokoroStore } from "@/lib/tts/kokoro/engine";
 import { useOfflineStore } from "@/lib/tts/kokoro/offline";
+import { energySnapshot } from "@/lib/tts/energy";
+import { setBufferOverride } from "@/lib/tts/power-policy";
 
 type FakeConfig = Record<string, unknown>;
 
@@ -65,6 +68,9 @@ Object.assign(window, {
     workerLog,
     srcSets: () => srcSets,
     diagnostics: diagnosticsReport,
+    energy: energySnapshot,
+    power: usePowerStore,
+    setBufferOverride,
     setFake(patch: FakeConfig) {
       fakeConfig = { ...fakeConfig, ...patch };
       channel.postMessage({ type: "config", config: fakeConfig });

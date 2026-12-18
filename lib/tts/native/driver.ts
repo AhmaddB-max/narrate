@@ -7,7 +7,7 @@ import { useProgressStore } from "@/lib/store/progress-store";
 import { useSettingsStore } from "@/lib/store/settings-store";
 import type { NarrationIndex } from "@/lib/text/narration";
 import { nativeLexicon, type SpokenSentence } from "@/lib/text/pronounce";
-import { estimateWords, isClipTiming, wordAt, wordTimes, type WordTime } from "../timing";
+import { estimateWords, isClipTiming, nextWordChange, wordAt, wordTimes, type WordTime } from "../timing";
 import { useKokoroStore } from "../kokoro/engine";
 import { useOfflineStore } from "../kokoro/offline";
 import { DEFAULT_KOKORO_VOICE } from "../kokoro/voices";
@@ -50,9 +50,10 @@ class NativeNarration {
   private asked = new Set<number>();
   private lastState: string | null = null;
   private lexiconSent: Promise<unknown> | null = null;
-  /** Last position report, to move the highlight smoothly between reports (they come 4–5 times a second). */
+  /** Last position report, to move the highlight on between reports (they come at most twice a second). */
   private last: { index: number; position: number; duration: number; at: number } | null = null;
-  private raf = 0;
+  /** Timer for the next word: one wake-up per word, none while the page is hidden. */
+  private wordTimer: ReturnType<typeof setTimeout> | null = null;
   private timingsUnavailable = false;
 
   /** Listen to the native side (once). Does nothing outside the app. */
@@ -65,6 +66,15 @@ class NativeNarration {
     void NarrateAudio.addListener("offline", (e) => this.onOffline(e));
     registerDiagnosticsSection(async () => (await NarrateAudio.diagnostics()).text);
     this.sendLexicon();
+    this.sendPowerPolicy();
+    useSettingsStore.subscribe((s, prev) => {
+      if (s.backgroundSave !== prev.backgroundSave) this.sendPowerPolicy();
+    });
+    // Hidden (app in the background, screen locked): no word work. Visible again: catch up at once.
+    document.addEventListener("visibilitychange", () => {
+      if (document.visibilityState === "hidden") this.stopFollowing();
+      else this.showWord();
+    });
     void NarrateAudio.modelStatus()
       .then((m) => this.onModel(m))
       .catch(() => {});
@@ -82,6 +92,15 @@ class NativeNarration {
       .then((entries) => NarrateAudio.setLexicon({ entries }))
       .catch((err: unknown) => logDiag("error", `Native setLexicon: ${err instanceof Error ? err.message : String(err)}`));
     return this.lexiconSent;
+  }
+
+  /** "Save the whole book in the background" lives natively too, so it applies while the page sleeps. */
+  private sendPowerPolicy() {
+    const backgroundSave = useSettingsStore.getState().backgroundSave;
+    NarrateAudio.setPowerPolicy({ backgroundSave }).catch((err: unknown) =>
+      // An app build from before this setting: it keeps saving as it always did.
+      logDiag("error", `Native setPowerPolicy: ${err instanceof Error ? err.message : String(err)}`),
+    );
   }
 
   bind(hooks: ControllerHooks) {
@@ -202,8 +221,9 @@ class NativeNarration {
     void this.run("offlineProgress", async () => this.onOffline(await NarrateAudio.offlineProgress({ bookId })));
   }
 
-  saveOffline(bookId: string) {
-    void this.run("saveBookOffline", async () => this.onOffline(await NarrateAudio.saveBookOffline({ bookId })));
+  /** `force`: save now even if the setting would wait for the charger. */
+  saveOffline(bookId: string, force = false) {
+    void this.run("saveBookOffline", async () => this.onOffline(await NarrateAudio.saveBookOffline({ bookId, force })));
   }
 
   stopSaving(bookId: string) {
@@ -265,7 +285,6 @@ class NativeNarration {
     this.requestTimings(i, false);
     this.requestTimings(i + 1, true);
     this.showWord();
-    this.follow();
   }
 
   /**
@@ -306,15 +325,29 @@ class NativeNarration {
     return times;
   }
 
-  /** Light the word being said, from the last report moved on by the time since (at the playback speed). */
+  /**
+   * Light the word being said, from the last report moved on by the time since
+   * (at the playback speed), and set a timer for when the next word starts.
+   */
   private showWord() {
+    this.stopFollowing();
     const l = this.last;
     const p = usePlayerStore.getState();
     if (!l || p.status !== "playing" || !useSettingsStore.getState().wordHighlight || !(l.duration > 0) || l.index !== p.index) return;
+    if (typeof document !== "undefined" && document.visibilityState === "hidden") return;
     const rate = useSettingsStore.getState().rate;
     const t = Math.min(l.duration, l.position + ((performance.now() - l.at) / 1000) * rate);
     const times = this.timesFor(l.index, l.duration);
     const w = wordAt(times, t);
+    const next = nextWordChange(times, t);
+    if (next !== null) {
+      // At most a second without a report-free check, so drift is caught.
+      const ms = Math.min(1000, Math.max(15, ((next - t) / Math.max(0.25, rate)) * 1000));
+      this.wordTimer = setTimeout(() => {
+        this.wordTimer = null;
+        this.showWord();
+      }, ms);
+    }
     const word = p.word;
     if (w < 0) {
       if (word) usePlayerStore.setState({ word: null });
@@ -325,20 +358,9 @@ class NativeNarration {
     if (!word || word[0] !== start || word[1] !== end) usePlayerStore.setState({ word: [start, end] });
   }
 
-  private follow() {
-    if (this.raf || typeof requestAnimationFrame === "undefined") return;
-    const step = () => {
-      this.raf = 0;
-      if (usePlayerStore.getState().status !== "playing" || document.visibilityState === "hidden") return;
-      this.showWord();
-      this.raf = requestAnimationFrame(step);
-    };
-    this.raf = requestAnimationFrame(step);
-  }
-
   private stopFollowing() {
-    if (this.raf) cancelAnimationFrame(this.raf);
-    this.raf = 0;
+    if (this.wordTimer) clearTimeout(this.wordTimer);
+    this.wordTimer = null;
   }
 
   private onModel(m: NativeModelInfo) {
@@ -359,7 +381,7 @@ class NativeNarration {
       if (o.paused) paused[o.bookId] = true;
       else delete paused[o.bookId];
       return {
-        jobs: { ...s.jobs, [o.bookId]: { done: o.done, total: o.total, running: o.running, voice: o.voice, auto: true } },
+        jobs: { ...s.jobs, [o.bookId]: { done: o.done, total: o.total, running: o.running, voice: o.voice, auto: true, held: o.paused ? null : (o.held ?? null) } },
         paused,
       };
     });

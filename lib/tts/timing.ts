@@ -358,3 +358,26 @@ export function wordAt(times: WordTime[], t: number, anticipate = 0.06): number 
   while (lo > 0 && times[lo].t1 - times[lo].t0 <= 0) lo--;
   return lo;
 }
+
+/**
+ * When (seconds into the clip) `wordAt` will next give a different answer:
+ * the next word that takes time starts (less the same anticipation). Lets the
+ * player wake up once per word instead of on every screen refresh.
+ * `null` when no other word follows.
+ */
+export function nextWordChange(times: WordTime[], t: number, anticipate = 0.06): number | null {
+  const x = t + anticipate;
+  // Binary search for the first word that hasn't started yet.
+  let lo = 0;
+  let hi = times.length;
+  while (lo < hi) {
+    const mid = (lo + hi) >> 1;
+    if (times[mid].t0 <= x) lo = mid + 1;
+    else hi = mid;
+  }
+  for (let k = lo; k < times.length; k++) {
+    // Words that take no time never show (wordAt skips back over them), except the very first.
+    if (k === 0 || times[k].t1 - times[k].t0 > 0) return times[k].t0 - anticipate;
+  }
+  return null;
+}

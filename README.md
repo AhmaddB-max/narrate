@@ -34,7 +34,7 @@ With no keys configured, Narrate is fully usable. It narrates with your device's
 Narrate runs [Kokoro-82M](https://github.com/hexgrad/kokoro) (Apache-2.0) in a Web Worker through `kokoro-js`. It uses WebGPU where available (fp32, ~330 MB one-time download) and otherwise WebAssembly (q8, ~95 MB). After the first download the model lives in the browser's storage and needs no network.
 
 - Each sentence is generated **once at 1× speed**, compressed to MP3 (64 kbps), and stored in IndexedDB under `book | voice | hash(sentence)`. Replays, rewinds and speed changes never regenerate anything: speed is applied at playback with pitch preserved.
-- While you listen, the next six sentences are generated ahead. **Save for offline** (cloud icon in the reader) generates the whole book in the background, starting from where you are.
+- While you listen, narration is generated ahead in bursts: up to about four minutes of listening, then nothing until less than a minute and a half is left, so the chip rests most of the time. The rest of the book is saved in the background **only while the device is charging** by default (Settings → Voice → "Save the whole book in the background": Only while charging / Always / Never); the cloud icon in the reader shows it and has **Save now anyway**. Generation backs off when it gets much slower than usual (a warm or busy device). Settings → Voice → Copy diagnostics includes energy counters (seconds of generation per minute of listening, model reloads, the buffer, battery). See `lib/tts/power-policy.ts`; `npm run test:power` checks the rules.
 - Rough storage: ~30 MB per hour of narration.
 - Voices: Heart (A) and Bella (A−) are the best; male voices top out at C+ in Kokoro's own grading.
 - If the model can't be downloaded, narration falls back to the device's voice for that session.
@@ -47,7 +47,8 @@ The same web app inside a Capacitor 8 shell (Swift Package Manager, no CocoaPods
 native code in `native/narrate-audio`: [FluidAudio](https://github.com/FluidInference/FluidAudio)'s Kokoro-82M Core ML
 pipeline generates each sentence once and stores it as AAC under Application Support; an `AVAudioEngine` queue plays
 them gaplessly with the pauses baked in, speed applied with the pitch kept; the lock screen, interruptions and headphone
-changes are handled natively, and the book saves itself in the background while open. The page (`lib/tts/native/`)
+changes are handled natively, and the book saves itself in the background while open (by default only while
+charging; read-ahead works in bursts and backs off in Low Power Mode or when iOS reports the phone is warm). The page (`lib/tts/native/`)
 sends the whole book to the native side and mirrors its events. `npm run build:ios` refreshes the committed web
 bundle in `ios/App/App/public`; `npm run test:ios-web` checks the page against a stand-in for the native plugin.
 Setup for the iPhone: [docs/IOS-SETUP.md](docs/IOS-SETUP.md).

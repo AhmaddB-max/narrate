@@ -109,8 +109,12 @@ Only needed the first time (the option appears after step 7).
   Center show the book and chapter, with play/pause and previous/next
   paragraph. Unplugging headphones pauses it; a phone call pauses it and it
   carries on afterwards.
-- While a book is open, Narrate saves the whole book's narration on the iPhone
-  by itself (the cloud icon in the reader shows how far it is, and can pause it).
+- While a book is open and the iPhone is charging, Narrate saves the whole
+  book's narration on the iPhone by itself (the cloud icon in the reader shows
+  how far it is, can pause it, and has "Save now anyway" when you're not
+  charging). Settings → Voice → "Save the whole book in the background"
+  changes this. While you listen, only the next few minutes are prepared, in
+  short bursts, and less in Low Power Mode or when the iPhone is warm.
 
 ## 11. Every 7 days: press Run again
 

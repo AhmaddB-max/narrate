@@ -1,3 +1,4 @@
+import CoreML
 import FluidAudio
 import Foundation
 
@@ -13,11 +14,47 @@ actor VoiceModel {
         case idle, downloading, warming, ready, error
     }
 
-    /// Where the model runs. Automatic = FluidAudio's default per-stage routing
-    /// (Neural Engine for the heavy stages). Processor = CPU only: slower, a
-    /// troubleshooting escape hatch if the Neural Engine path misbehaves.
+    /// Where the model runs. Automatic = the most energy-efficient placement FluidAudio
+    /// runs reliably on this OS (`efficientUnits`: the Neural Engine for the heavy stages).
+    /// Processor = CPU only: slower and warmer, a troubleshooting escape hatch if the
+    /// Neural Engine path misbehaves.
     enum Routing: String {
         case automatic, processor
+    }
+
+    /// The per-stage placement for "Automatic", from FluidAudio 0.18.5's source
+    /// (KokoroAneModelStore.swift, `KokoroAneComputeUnits`):
+    ///  - Albert, Alignment, Prosody and the Vocoder (the bulk of the work) run on
+    ///    `.cpuAndNeuralEngine` in every preset that isn't CPU- or GPU-only. The Neural
+    ///    Engine is the most energy-efficient place for them.
+    ///  - PostAlbert is `.cpuOnly` in every shipped preset: on the Neural Engine it is a
+    ///    CPU fallback anyway and fails from the second call on iOS 27.2 (FluidAudio #1155,
+    ///    #1200), so `.allAne` isn't an option.
+    ///  - Noise and the Tail (iSTFT) are fp32-only graphs the Neural Engine can't take.
+    ///    On iOS 27+ `.default` puts them on the processor (`.aneTailCpu`: no graphics
+    ///    chip at all, because MPSGraph aborts there, #843); on iOS 26 and earlier on the
+    ///    graphics chip (`.aneTailGpu`), because the processor path crashes in libBNNS
+    ///    there (#667).
+    /// So FluidAudio's `.default` already is "prefer the Neural Engine"; naming a preset
+    /// here would only stop following its OS-specific fixes. `routing-units` in the log
+    /// shows what each stage actually got.
+    static var efficientUnits: KokoroAneComputeUnits { .default }
+
+    static func describeUnits(_ u: KokoroAneComputeUnits) -> String {
+        func name(_ x: MLComputeUnits) -> String {
+            switch x {
+            case .cpuOnly: return "cpu"
+            case .cpuAndGPU: return "cpu+gpu"
+            case .cpuAndNeuralEngine: return "cpu+ane"
+            case .all: return "all"
+            @unknown default: return "?"
+            }
+        }
+        return "albert \(name(u.albert)), postAlbert \(name(u.postAlbert)), alignment \(name(u.alignment)), prosody \(name(u.prosody)), noise \(name(u.noise)), vocoder \(name(u.vocoder)), tail \(name(u.tail))"
+    }
+
+    static func usesGraphicsChip(_ u: KokoroAneComputeUnits) -> Bool {
+        [u.albert, u.postAlbert, u.alignment, u.prosody, u.noise, u.vocoder, u.tail].contains { $0 == .cpuAndGPU || $0 == .all }
     }
 
     /// The voices Narrate offers (lib/tts/kokoro/voices.ts). Fetched with the model
@@ -35,6 +72,8 @@ actor VoiceModel {
         let error: String?
         let speed: Double?
         let routing: Routing
+        /// Times a copy of the model was loaded this launch (each is a burst of work).
+        let loads: Int
     }
 
     let directory: URL
@@ -56,6 +95,7 @@ actor VoiceModel {
     /// from launch, before the page is awake.
     private var lexicon: [String: String] = [:]
     private static let lexiconKey = "narrate.lexicon"
+    private var loads = 0
 
     /// One generated sentence: its samples, and when each phoneme is spoken.
     struct Synthesized: Sendable {
@@ -90,7 +130,7 @@ actor VoiceModel {
     }
 
     func info() -> Info {
-        Info(status: status, progress: progress, error: lastError, speed: speed, routing: routing)
+        Info(status: status, progress: progress, error: lastError, speed: speed, routing: routing, loads: loads)
     }
 
     private func publish() {
@@ -148,10 +188,14 @@ actor VoiceModel {
         status = .warming
         progress = 1
         publish()
-        let units: KokoroAneComputeUnits = routing == .processor ? .cpuOnly : .default
+        let units: KokoroAneComputeUnits = routing == .processor ? .cpuOnly : Self.efficientUnits
+        NativeLog.shared.log(
+            "routing-units", Self.describeUnits(units),
+            ["routing": routing.rawValue, "graphicsChip": Self.usesGraphicsChip(units)])
         let m = KokoroAneManager(
             variant: .english, defaultVoice: Self.defaultVoice, directory: directory, computeUnits: units)
         try await m.initialize(preloadVoices: Set(Self.voices))
+        loads += 1
         let appliedLexicon = lexicon
         if !appliedLexicon.isEmpty { await m.setEnglishCustomLexicon(appliedLexicon) }
         // Warm up so the first real sentence isn't slowed by first-run compilation.
@@ -267,6 +311,7 @@ actor VoiceModel {
             variant: .english, defaultVoice: Self.defaultVoice, directory: directory, computeUnits: .cpuOnly)
         // Everything is on disk already: this only loads.
         try await m.initialize(preloadVoices: Set(Self.voices))
+        loads += 1
         if !lexicon.isEmpty { await m.setEnglishCustomLexicon(lexicon) }
         backgroundManager = m
         NativeLog.shared.log("model-background-ready", nil, ["ms": Int(Date().timeIntervalSince(started) * 1000)])

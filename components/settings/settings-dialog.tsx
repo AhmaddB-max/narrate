@@ -16,6 +16,7 @@ import { diagnosticsReport } from "@/lib/diagnostics";
 import { isNativeApp } from "@/lib/platform/native";
 import { EXPLANATION_STYLES } from "@/lib/explain/styles";
 import { RATE_MAX, RATE_MIN, useSettingsStore, type NarratorDevice, type ReaderWidth } from "@/lib/store/settings-store";
+import type { BackgroundSave } from "@/lib/tts/power-policy";
 import { PROVIDERS } from "@/lib/tts/registry";
 import type { ProviderId } from "@/lib/tts/types";
 import { cn, copyText } from "@/lib/utils";
@@ -158,6 +159,27 @@ export function SettingsDialog({ open, onOpenChange, initialTab = "voice" }: { o
                     <SelectItem value="auto">Automatic</SelectItem>
                     <SelectItem value="gpu">Graphics chip (faster, larger download)</SelectItem>
                     <SelectItem value="cpu">Processor (steadier)</SelectItem>
+                  </SelectContent>
+                </Select>
+              </Row>
+            )}
+            {s.provider === "kokoro" && (
+              <Row
+                label="Save the whole book in the background"
+                hint={
+                  native
+                    ? "Making a whole book's narration keeps the iPhone busy for a long time. The next few minutes are always prepared as you listen."
+                    : "Making a whole book's narration keeps the device busy for a long time. The next few minutes are always prepared as you listen. Safari can't tell whether you're charging, so there it waits unless you choose Always."
+                }
+              >
+                <Select value={s.backgroundSave} onValueChange={(v) => s.set({ backgroundSave: v as BackgroundSave })}>
+                  <SelectTrigger aria-label="Save the whole book in the background">
+                    <SelectValue />
+                  </SelectTrigger>
+                  <SelectContent>
+                    <SelectItem value="charging">Only while charging</SelectItem>
+                    <SelectItem value="always">Always</SelectItem>
+                    <SelectItem value="never">Never</SelectItem>
                   </SelectContent>
                 </Select>
               </Row>

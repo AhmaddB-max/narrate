@@ -3,6 +3,7 @@
 import { create } from "zustand";
 import { createJSONStorage, persist } from "zustand/middleware";
 import type { ExplanationStyleId } from "@/lib/explain/styles";
+import type { BackgroundSave } from "@/lib/tts/power-policy";
 import type { ProviderId } from "@/lib/tts/types";
 
 export type ReaderFont = "serif" | "sans";
@@ -19,6 +20,8 @@ export interface SettingsState {
   volume: number;
   muted: boolean;
   narratorDevice: NarratorDevice;
+  /** Save the whole book ahead of time: only while charging (default), always, or never. */
+  backgroundSave: BackgroundSave;
   // Reading
   font: ReaderFont;
   fontSize: number;
@@ -47,6 +50,7 @@ export const useSettingsStore = create<SettingsState>()(
       volume: 1,
       muted: false,
       narratorDevice: "auto",
+      backgroundSave: "charging",
       font: "serif",
       fontSize: 20,
       lineHeight: 1.7,

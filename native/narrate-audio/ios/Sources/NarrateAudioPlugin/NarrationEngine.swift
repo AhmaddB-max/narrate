@@ -7,6 +7,12 @@ import UIKit
 /// listener (and the rest of the book, so it "saves itself"), the stored audio,
 /// the audio session and the lock screen.
 ///
+/// Energy (the same rules as the web player, lib/tts/power-policy.ts): generating
+/// is what costs battery and heat, so read-ahead works in bursts (fill to about
+/// four minutes of listening, then nothing until it's below a minute and a half),
+/// the rest of the book is saved only when allowed (by default only while
+/// charging), and both back off when iOS reports Low Power Mode or a warm device.
+///
 /// The web page only sends commands and mirrors events. That matters because iOS
 /// suspends the page's JavaScript when the app is in the background or the screen
 /// is locked; this class keeps going regardless.
@@ -82,6 +88,7 @@ final class NarrationEngine {
     private var asideTask: Task<Void, Never>?
     private var pendingAside: ((Bool, String?) -> Void)?
 
+    /// Runs only while playing (position, lock screen, topping up the queue).
     private var ticker: Timer?
     private var appActive = true
     /// Generating failed while the app was in the background (iOS may keep the
@@ -96,8 +103,47 @@ final class NarrationEngine {
     private var engineStoppedTicks = 0
     private var started = false
 
-    /// Listening time to keep generated ahead of the listener, in seconds.
-    private let readAheadSeconds: Double = 600
+    // MARK: Energy
+
+    /// "Save the whole book in the background" (Settings → Voice), kept here so it applies
+    /// while the page is asleep.
+    enum BackgroundSave: String {
+        case charging, always, never
+    }
+    private static let backgroundSaveKey = "narrate.backgroundSave"
+    private var backgroundSave =
+        BackgroundSave(rawValue: UserDefaults.standard.string(forKey: NarrationEngine.backgroundSaveKey) ?? "") ?? .charging
+    /// Books the person asked to save now ("Save now anyway"): the charger rule doesn't apply (this launch).
+    private var forcedSave = Set<String>()
+    private var charging = false
+    private var lowPower = false
+    private var thermal: ProcessInfo.ThermalState = .nominal
+    /// Read-ahead is filling (true) or resting until the low-water mark (false).
+    private var refilling = true
+    /// Don't start another non-urgent sentence before this (rests when the device is warm).
+    private var restUntil: Date?
+    /// The generator's wait, cut short by `poke()` when something changes.
+    private var wakeWaiter: CheckedContinuation<Void, Never>?
+    /// Counters for diagnostics (this launch).
+    private var aheadWork: Double = 0
+    private var backgroundWork: Double = 0
+    private var aheadCount = 0
+    private var backgroundCount = 0
+    private var listening: Double = 0
+    private var listeningSince: Date?
+    private var refills = 0
+    private var fulls = 0
+    private var lastBurst: String = "none"
+
+    /// Listening time (seconds, at the current speed) to keep ready, and how long to rest
+    /// between sentences (as a multiple of the work the last one took).
+    private struct Targets {
+        let high: Double
+        let low: Double
+        let restFactor: Double
+        /// Only the sentence about to play (critical heat).
+        let nextOnly: Bool
+    }
 
     private init() {}
 
@@ -143,10 +189,24 @@ final class NarrationEngine {
         let observer = makeModelObserver()
         let model = self.model
         Task { await model.setObserver(observer) }
-        let t = Timer(timeInterval: 0.25, repeats: true) { [weak self] _ in self?.tick() }
-        RunLoop.main.add(t, forMode: .common)
-        ticker = t
-        NativeLog.shared.log("app-start", nil, ["os": UIDevice.current.systemVersion, "model": UIDevice.current.model])
+        // Charging, Low Power Mode and heat decide how much is generated.
+        UIDevice.current.isBatteryMonitoringEnabled = true
+        _ = nc.addObserver(forName: UIDevice.batteryStateDidChangeNotification, object: nil, queue: .main) { [weak self] _ in
+            self?.powerChanged()
+        }
+        _ = nc.addObserver(forName: ProcessInfo.thermalStateDidChangeNotification, object: nil, queue: .main) { [weak self] _ in
+            self?.powerChanged()
+        }
+        _ = nc.addObserver(forName: Notification.Name.NSProcessInfoPowerStateDidChange, object: nil, queue: .main) { [weak self] _ in
+            self?.powerChanged()
+        }
+        readPower()
+        NativeLog.shared.log(
+            "app-start", nil,
+            [
+                "os": UIDevice.current.systemVersion, "model": UIDevice.current.model, "charging": charging, "lowPower": lowPower,
+                "thermal": Self.thermalName(thermal), "backgroundSave": backgroundSave.rawValue,
+            ])
     }
 
     private func makeModelObserver() -> @Sendable (VoiceModel.Info) -> Void {
@@ -231,9 +291,12 @@ final class NarrationEngine {
         resumeOffset = 0
         autosaveCursor = index
         state = .idle
+        refilling = true
         NativeLog.shared.log("book-load", nil, ["sentences": b.count, "stored": knownUnique, "at": index])
+        stateChanged()
         updateNowPlaying(force: true)
         ensureGenerator()
+        poke()
         if !(modelInfo?.status == .ready) && (knownUnique < b.unique.count) { requestModel() }
         emitOffline(force: true)
         return snapshot()
@@ -254,6 +317,7 @@ final class NarrationEngine {
         pausedByInterruption = false
         player.reset()
         state = newState
+        stateChanged()
     }
 
     /// Our own saved place wins if it's newer than the page's (the page can't save while suspended).
@@ -315,6 +379,7 @@ final class NarrationEngine {
             feed()
         }
         ensureGenerator()
+        poke()
         updateNowPlaying(force: true)
     }
 
@@ -359,6 +424,7 @@ final class NarrationEngine {
         autosaveCursor = i
         savePosition()
         emitProgress(force: true)
+        poke()
     }
 
     /// Make sure the audio engine runs; rebuilds it once if it won't start.
@@ -413,6 +479,7 @@ final class NarrationEngine {
         failures.removeAll()
         reloadKnown()
         NativeLog.shared.log("voice", next)
+        refilling = true
         guard book != nil else { return }
         let wasPlaying = wantsPlay
         resetQueue(at: index)
@@ -528,18 +595,59 @@ final class NarrationEngine {
 
     // MARK: - Generating ahead ("saves itself")
 
+    /// One loop makes every sentence, one at a time. When there's nothing to do it sleeps
+    /// until something changes (`poke()`): no polling while the read-ahead rests.
     private func ensureGenerator() {
         guard generator == nil else { return }
         generator = Task { @MainActor [weak self] in
             while !Task.isCancelled {
                 guard let self else { return }
                 if let job = self.nextJob() {
+                    if !job.urgent, let until = self.restUntil, until.timeIntervalSinceNow > 0 {
+                        await self.sleepUntilPoked(until.timeIntervalSinceNow)
+                        continue
+                    }
+                    let started = Date()
                     await self.generate(job)
+                    self.generated(job, seconds: Date().timeIntervalSince(started))
                 } else {
-                    try? await Task.sleep(nanoseconds: 400_000_000)
+                    // Resting: woken by playback moving on, a seek, a setting, the charger…
+                    await self.sleepUntilPoked(5)
                 }
             }
         }
+    }
+
+    @MainActor
+    private func sleepUntilPoked(_ seconds: Double) async {
+        guard seconds > 0 else { return }
+        await withCheckedContinuation { (c: CheckedContinuation<Void, Never>) in
+            self.wakeWaiter?.resume()
+            self.wakeWaiter = c
+            DispatchQueue.main.asyncAfter(deadline: .now() + seconds) { [weak self] in self?.poke() }
+        }
+    }
+
+    /// Something changed that may mean work: wake the generator if it's waiting.
+    private func poke() {
+        guard let c = wakeWaiter else { return }
+        wakeWaiter = nil
+        c.resume()
+    }
+
+    /// Counters, and a rest before the next sentence when the device is warm.
+    private func generated(_ job: Job, seconds: Double) {
+        if job.ahead {
+            aheadWork += seconds
+            aheadCount += 1
+        } else {
+            backgroundWork += seconds
+            backgroundCount += 1
+        }
+        var factor = targets().restFactor
+        // Saving the rest of the book while merely warm: let the chip breathe between sentences.
+        if !job.ahead && thermal == .fair { factor = max(factor, 0.5) }
+        restUntil = factor > 0 && !job.urgent ? Date().addingTimeInterval(min(8, seconds * factor)) : nil
     }
 
     private struct Job {
@@ -549,6 +657,8 @@ final class NarrationEngine {
         let bookId: String
         let voice: String
         let ahead: Bool
+        /// Needed to keep playing now: never waits for a rest.
+        var urgent: Bool = false
     }
 
     private func autosavePaused(_ id: String) -> Bool {
@@ -561,33 +671,62 @@ final class NarrationEngine {
         UserDefaults.standard.set(d, forKey: "narrate.autosavePaused")
     }
 
-    /// What to generate next: first whatever the listener will hear in the next few
-    /// minutes, then (unless saving is paused for this book) the rest of the book,
-    /// from the listener's place onwards and then from the start.
+    /// What to generate next:
+    ///  0. the sentence about to play, at once (whatever else is going on);
+    ///  1. read-ahead in bursts: fill to the high-water mark, then nothing until what's
+    ///     ready drops below the low-water mark (only while the listener wants sound;
+    ///     paused, just the next sentence is kept ready so play starts at once);
+    ///  2. the rest of the book (unless saving is paused for it or held: by default
+    ///     only while charging, never in Low Power Mode or when the iPhone is hot),
+    ///     from the listener's place onwards and then from the start.
     private func nextJob() -> Job? {
         guard let b = book, b.count > 0 else { return nil }
         guard modelInfo?.status == .ready else { return nil }
         if backgroundBlocked && !appActive { return nil }
         if consecutiveFailures >= 6 { return nil }
-        func job(_ i: Int, ahead: Bool) -> Job {
-            Job(index: i, hash: b.hashes[i], text: b.texts[i], bookId: b.id, voice: voice, ahead: ahead)
+        func job(_ i: Int, ahead: Bool, urgent: Bool = false) -> Job {
+            Job(index: i, hash: b.hashes[i], text: b.texts[i], bookId: b.id, voice: voice, ahead: ahead, urgent: urgent)
         }
         func needs(_ i: Int) -> Bool {
             let h = b.hashes[i]
             return !known.contains(h) && !failed.contains(h) && h != inFlight
         }
-        // 1. Read-ahead, measured in listening time.
-        let horizon = readAheadSeconds * Double(rate) * (appActive ? 1 : 3)
-        var i = min(index, b.count - 1)
-        let from = b.starts[i]
-        while i < b.count && b.starts[i] - from < horizon {
-            if needs(i) { return job(i, ahead: true) }
-            i += 1
+        let t = targets()
+        let start = min(max(0, index), b.count - 1)
+        let ready = bufferedAhead(b, from: start, limit: t.high + 30)
+
+        // 0. The sentence about to play.
+        if let m = ready.missing, needs(m), state == .loading || ready.seconds < 20 || !wantsPlay {
+            if wantsPlay || m <= start + 1 { return job(m, ahead: true, urgent: wantsPlay) }
         }
-        // 2. The rest of the book.
-        guard !autosavePaused(b.id), knownUnique < b.unique.count else { return nil }
-        if ProcessInfo.processInfo.thermalState == .serious || ProcessInfo.processInfo.thermalState == .critical { return nil }
-        if autosaveCursor < i { autosaveCursor = i }
+
+        // 1. Read-ahead, in bursts (only while listening).
+        if wantsPlay && !t.nextOnly {
+            if refilling && ready.seconds >= t.high {
+                refilling = false
+                fulls += 1
+                lastBurst = "full at \(Self.secs(ready.seconds)) s"
+                NativeLog.shared.log("readahead-full", nil, ["buffer": Self.secs(ready.seconds), "high": Int(t.high), "at": index])
+            } else if !refilling && ready.seconds < t.low {
+                refilling = true
+                refills += 1
+                lastBurst = "refill at \(Self.secs(ready.seconds)) s"
+                NativeLog.shared.log("readahead-refill", nil, ["buffer": Self.secs(ready.seconds), "low": Int(t.low), "at": index])
+            }
+            if refilling, let m = ready.missing {
+                let from = b.starts[start]
+                var i = m
+                while i < b.count && (b.starts[i] - from) / Double(rate) < t.high {
+                    if needs(i) { return job(i, ahead: true) }
+                    i += 1
+                }
+            }
+        }
+
+        // 2. The rest of the book, only when it's cheap (and never mid-burst).
+        if wantsPlay && refilling && ready.missing != nil { return nil }
+        guard saveHold(b.id) == nil, knownUnique < b.unique.count else { return nil }
+        if autosaveCursor < start { autosaveCursor = start }
         while autosaveCursor < b.count {
             if needs(autosaveCursor) { return job(autosaveCursor, ahead: false) }
             autosaveCursor += 1
@@ -596,6 +735,87 @@ final class NarrationEngine {
             return job(k, ahead: false)
         }
         return nil
+    }
+
+    /// Listening time (seconds at the current speed, estimated from the text) ready from
+    /// sentence `from` on, and the first sentence that isn't ready (nil: ready to the end).
+    private func bufferedAhead(_ b: Book, from: Int, limit: Double) -> (seconds: Double, missing: Int?) {
+        let speed = Double(max(0.25, rate))
+        var i = from
+        while i < b.count {
+            let h = b.hashes[i]
+            let secs = (b.starts[i] - b.starts[from]) / speed
+            if !(known.contains(h) || failed.contains(h)) { return (secs, i) }
+            if secs > limit { return (secs, nil) }
+            i += 1
+        }
+        return (.infinity, nil)
+    }
+
+    /// How much to keep ready, given Low Power Mode and heat (same numbers as the web's power-policy.ts).
+    private func targets() -> Targets {
+        if thermal == .critical { return Targets(high: 0, low: 0, restFactor: 2, nextOnly: true) }
+        if thermal == .serious { return Targets(high: 60, low: 25, restFactor: 1, nextOnly: false) }
+        if lowPower { return Targets(high: 120, low: 45, restFactor: 0, nextOnly: false) }
+        return Targets(high: 240, low: 90, restFactor: 0, nextOnly: false)
+    }
+
+    /// Why saving the rest of a book should wait (nil: go ahead).
+    private func saveHold(_ id: String) -> String? {
+        if autosavePaused(id) { return "paused" }
+        let forced = forcedSave.contains(id)
+        if !forced && backgroundSave == .never { return "setting" }
+        if !forced && backgroundSave == .charging && !charging { return "charger" }
+        if lowPower { return "low-power" }
+        if thermal == .serious || thermal == .critical { return "thermal" }
+        return nil
+    }
+
+    /// Seconds for the log ("end" when everything to the end of the book is ready).
+    private static func secs(_ x: Double) -> String {
+        x.isFinite ? String(Int(x.rounded())) : "end"
+    }
+
+    // MARK: - Power
+
+    private static func thermalName(_ t: ProcessInfo.ThermalState) -> String {
+        switch t {
+        case .nominal: return "nominal"
+        case .fair: return "fair"
+        case .serious: return "serious"
+        case .critical: return "critical"
+        @unknown default: return "unknown"
+        }
+    }
+
+    private func readPower() {
+        let battery = UIDevice.current.batteryState
+        charging = battery == .charging || battery == .full
+        lowPower = ProcessInfo.processInfo.isLowPowerModeEnabled
+        thermal = ProcessInfo.processInfo.thermalState
+    }
+
+    /// Charger, Low Power Mode or heat changed: log it, re-plan, tell the page.
+    private func powerChanged() {
+        let before = (charging, lowPower, thermal)
+        readPower()
+        guard before.0 != charging || before.1 != lowPower || before.2 != thermal else { return }
+        NativeLog.shared.log(
+            "power", nil, ["charging": charging, "lowPower": lowPower, "thermal": Self.thermalName(thermal)])
+        if thermal != .nominal && thermal != .fair { restUntil = nil }
+        poke()
+        emitOffline(force: true)
+    }
+
+    /// From the page: Settings → Voice → "Save the whole book in the background".
+    func setBackgroundSave(_ value: String) {
+        let next = BackgroundSave(rawValue: value) ?? .charging
+        guard next != backgroundSave else { return }
+        backgroundSave = next
+        UserDefaults.standard.set(next.rawValue, forKey: Self.backgroundSaveKey)
+        NativeLog.shared.log("background-save", next.rawValue, ["charging": charging])
+        poke()
+        emitOffline(force: true)
     }
 
     /// Runs on the main actor (the model works on its own actor; the file is written
@@ -696,6 +916,7 @@ final class NarrationEngine {
         emit?("model", Self.modelDict(info))
         if info.status == .ready {
             consecutiveFailures = 0
+            poke()
             if wantsPlay { feed() }
         } else if info.status == .error {
             modelLoadRequested = false
@@ -723,23 +944,35 @@ final class NarrationEngine {
         }
         let paused = autosavePaused(id)
         let complete = knownUnique >= b.unique.count
-        let running = !paused && !complete && modelInfo?.status != .error
-        return ["bookId": id, "done": knownUnique, "total": b.unique.count, "running": running, "paused": paused, "voice": voice]
+        let hold = saveHold(id)
+        let running = !paused && !complete && hold == nil && modelInfo?.status != .error
+        var d: [String: Any] = [
+            "bookId": id, "done": knownUnique, "total": b.unique.count, "running": running, "paused": paused, "voice": voice,
+        ]
+        if let hold, hold != "paused", !complete { d["held"] = hold }
+        return d
     }
 
-    func saveOffline(_ id: String) {
+    /// "Continue saving" (follow the setting again) or, with `force`, "Save now anyway".
+    func saveOffline(_ id: String, force: Bool = false) {
         setAutosavePaused(id, false)
+        if force {
+            forcedSave.insert(id)
+            NativeLog.shared.log("autosave-forced", nil, ["setting": backgroundSave.rawValue, "charging": charging])
+        }
         if book?.id == id {
             consecutiveFailures = 0
             backgroundBlocked = false
             requestModel()
             ensureGenerator()
+            poke()
         }
         emitOffline(force: true)
     }
 
     func stopSaving(_ id: String) {
         setAutosavePaused(id, true)
+        forcedSave.remove(id)
         emitOffline(force: true)
     }
 
@@ -863,6 +1096,8 @@ final class NarrationEngine {
             let model = self.model
             Task { await model.releaseBackgroundManager() }
         }
+        readPower()
+        poke()
         // The page was asleep: bring it up to date in one go.
         emitState()
         emitProgress(force: true)
@@ -878,15 +1113,21 @@ final class NarrationEngine {
 
     // MARK: - Clock
 
+    /// Every quarter second, only while playing (see `stateChanged`).
     private func tick() {
-        guard let b = book else { return }
-        if state == .playing, let p = player.position() {
+        guard let b = book, state == .playing else {
+            stopTicker()
+            return
+        }
+        if let p = player.position() {
             framesIntoSentence = p.frames
             if p.index != index {
                 index = p.index
                 savePosition()
                 emitProgress(force: true)
                 updateNowPlaying(force: true)
+                // Playback moved on: the read-ahead may have dropped below its low-water mark.
+                poke()
             } else {
                 emitProgress(force: false)
             }
@@ -914,7 +1155,35 @@ final class NarrationEngine {
     private func setState(_ s: PlayState) {
         guard s != state || s == .error else { return }
         state = s
+        stateChanged()
         emitState()
+    }
+
+    /// The clock runs only while playing (it used to wake the app four times a second
+    /// whenever a book was open), and listening time is counted for diagnostics.
+    private func stateChanged() {
+        // Waiting for a sentence, starting, stopping: the generator re-plans at once.
+        poke()
+        if state == .playing {
+            if ticker == nil {
+                let t = Timer(timeInterval: 0.25, repeats: true) { [weak self] _ in self?.tick() }
+                t.tolerance = 0.05
+                RunLoop.main.add(t, forMode: .common)
+                ticker = t
+            }
+            if listeningSince == nil { listeningSince = Date() }
+        } else {
+            stopTicker()
+            if let since = listeningSince {
+                listening += Date().timeIntervalSince(since)
+                listeningSince = nil
+            }
+        }
+    }
+
+    private func stopTicker() {
+        ticker?.invalidate()
+        ticker = nil
     }
 
     private func emitState() {
@@ -924,12 +1193,13 @@ final class NarrationEngine {
         emit?("state", d)
     }
 
-    /// Position updates only while the app is on screen (the page is asleep otherwise);
-    /// a full update is sent when it comes back.
+    /// Position updates only while the app is on screen (the page is asleep otherwise),
+    /// at most twice a second (the page times the words in between itself); a full
+    /// update is sent when it comes back and whenever the sentence changes.
     private func emitProgress(force: Bool) {
         guard let b = book, appActive else { return }
         let now = Date().timeIntervalSince1970
-        if !force && now - lastProgressEmit < 0.2 { return }
+        if !force && now - lastProgressEmit < 0.5 { return }
         lastProgressEmit = now
         var position = 0.0
         var duration = 0.0
@@ -974,7 +1244,28 @@ final class NarrationEngine {
     }
 
     func diagnosticsContext() -> [String: Any] {
-        [
+        let listened = listening + (listeningSince.map { Date().timeIntervalSince($0) } ?? 0)
+        let minutes = listened / 60
+        let work = aheadWork + backgroundWork
+        let perMinute = minutes > 0.05 ? String(format: "%.1f", work / minutes) : "n/a"
+        let aheadPerMinute = minutes > 0.05 ? String(format: "%.1f", aheadWork / minutes) : "n/a"
+        var readyText = "-"
+        if let b = book, b.count > 0 {
+            let ready = bufferedAhead(b, from: min(max(0, index), b.count - 1), limit: 3600)
+            readyText = ready.seconds.isFinite ? "\(Self.secs(ready.seconds)) s" : "to the end"
+        }
+        let t = targets()
+        let phase = refilling ? "filling" : "resting"
+        let held = book.flatMap { saveHold($0.id) } ?? "no"
+        let workText = String(format: "%.0f", work)
+        let aheadText = String(format: "%.0f", aheadWork)
+        let savingText = String(format: "%.0f", backgroundWork)
+        let minutesText = String(format: "%.1f", minutes)
+        return [
+            "energy": "generation \(workText) s (read-ahead \(aheadText) s / \(aheadCount) sentences, saving \(savingText) s / \(backgroundCount)) for \(minutesText) min of listening: \(perMinute) s per listening minute (read-ahead only \(aheadPerMinute))",
+            "readAhead": "\(phase), ready \(readyText), target \(Int(t.high))/\(Int(t.low)) s, \(refills) refills / \(fulls) fulls, last \(lastBurst)",
+            "power": "charging \(charging), low power \(lowPower), thermal \(Self.thermalName(thermal)), background save \(backgroundSave.rawValue), saving held: \(held)",
+            "modelLoads": modelInfo?.loads ?? 0,
             "state": state.rawValue,
             "at": "\(index)/\(book?.count ?? 0)",
             "voice": voice,

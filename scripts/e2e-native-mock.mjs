@@ -12,7 +12,10 @@
 // play/pause/seek/speed/voice commands, highlighting, lock-screen-style
 // commands that start on the native side, the first-launch model download,
 // offline saving, switching voices engines, reopening at the native side's
-// newer place, and "Copy diagnostics" including the native log.
+// newer place, and "Copy diagnostics" including the native log. Energy: the
+// "Save the whole book in the background" setting reaches the native side,
+// saving that waits for the charger is shown and can be started anyway, and
+// the word highlight does no per-frame work.
 //
 // What it can't check: anything in Swift. That needs Xcode and an iPhone.
 //
@@ -128,6 +131,10 @@ const MOCK = `
     pos: 0,
     spoken: [],
     continuePlaying: saved.continuePlaying || null,
+    // Energy: the page's setting, and whether the "iPhone" is charging.
+    policy: null,
+    charging: true,
+    forced: {},
   });
   const persist = () =>
     sessionStorage.setItem(KEY, JSON.stringify({ places: M.places, autosavePaused: M.autosavePaused, continuePlaying: M.continuePlaying, model: M.model.status === "ready" ? M.model : undefined }));
@@ -138,7 +145,9 @@ const MOCK = `
     const b = M.book; if (!b) return null;
     const total = new Set(b.texts).size;
     const paused = !!M.autosavePaused[b.bookId];
-    return { bookId: b.bookId, done: Math.min(M.done, total), total, running: !paused && M.done < total && M.model.status === "ready", paused, voice: M.voice };
+    const forced = !!M.forced[b.bookId];
+    const held = paused || M.done >= total ? null : !forced && M.policy === "never" ? "setting" : !forced && M.policy === "charging" && !M.charging ? "charger" : null;
+    return { bookId: b.bookId, done: Math.min(M.done, total), total, running: !paused && !held && M.done < total && M.model.status === "ready", paused, voice: M.voice, ...(held ? { held } : {}) };
   };
   const loadModel = () => {
     if (M.model.status === "downloading" || M.model.status === "warming" || M.model.status === "ready") return;
@@ -184,7 +193,7 @@ const MOCK = `
         emit("progress", { bookId: M.book.bookId, index: M.index, position: Math.min(M.pos, d), duration: d });
       }
       // Auto-save a few sentences per tick while the model is ready.
-      if (M.model.status === "ready" && !M.autosavePaused[M.book.bookId]) { M.done += 2; const o = offline(); if (o) emit("offline", o); }
+      { const o = offline(); if (o && o.running) { M.done += 2; emit("offline", offline()); } }
       M.continuePlaying = { bookId: M.book.bookId }; persist();
     }, tick * 1000);
   };
@@ -219,7 +228,7 @@ const MOCK = `
     setRouting(o) { M.model = { ...M.model, routing: o.mode === "cpu" ? "processor" : "automatic" }; return {}; },
     prepareModel() { loadModel(); return { ...M.model }; },
     modelStatus() { return { ...M.model }; },
-    saveBookOffline(o) { delete M.autosavePaused[o.bookId]; persist(); const off = offline(); if (off) emit("offline", off); return off || { bookId: o.bookId, done: 0, total: 0, running: false, paused: false, voice: M.voice }; },
+    saveBookOffline(o) { delete M.autosavePaused[o.bookId]; if (o.force) M.forced[o.bookId] = true; persist(); const off = offline(); if (off) emit("offline", off); return off || { bookId: o.bookId, done: 0, total: 0, running: false, paused: false, voice: M.voice }; },
     stopSaving(o) { M.autosavePaused[o.bookId] = true; persist(); const off = offline(); if (off) emit("offline", off); return off || { bookId: o.bookId, done: 0, total: 0, running: false, paused: true, voice: M.voice }; },
     offlineProgress(o) { return offline() || { bookId: o.bookId, done: 0, total: 0, running: false, paused: !!M.autosavePaused[o.bookId], voice: M.voice }; },
     deleteBook() { return {}; },
@@ -227,6 +236,7 @@ const MOCK = `
     stopSpeaking() { return {}; },
     getState() { return snap(); },
     setLexicon(o) { M.lexicon = o.entries; return {}; },
+    setPowerPolicy(o) { M.policy = o.backgroundSave; const off = offline(); if (off) emit("offline", off); return {}; },
     // Kokoro-style durations for the sentence (one token per letter, spaces between words), like the native side stores.
     wordTimings(o) {
       if (!M.book || M.book.bookId !== o.bookId || !M.book.texts[o.index]) return { timing: null };
@@ -245,6 +255,8 @@ const MOCK = `
   // Lock-screen style commands that start on the native side.
   M.remotePause = () => pause();
   M.remotePlay = () => play();
+  // The charger is plugged in or out (natively this comes from UIDevice battery notifications).
+  M.setCharging = (c) => { M.charging = c; const off = offline(); if (off) emit("offline", off); };
   const methods = Object.keys(H).map((name) => ({ name, rtype: "promise" }));
   methods.push({ name: "addListener", rtype: "callback" });
   window.Capacitor = {
@@ -296,6 +308,8 @@ try {
   await waitFor(async () => (await calls("prepareModel")).length > 0, 5000, "prepareModel on launch");
   check("starts the one-time model download on first launch", true, (await calls("setRouting")).map((c) => c.options.mode));
   await waitFor(async () => (await native()).model === "ready", 5000, "mock model ready");
+  await waitFor(async () => (await calls("setPowerPolicy")).length > 0, 5000, "setPowerPolicy on launch");
+  check("tells the native side to save whole books only while charging (default)", (await calls("setPowerPolicy"))[0].options.backgroundSave === "charging", (await calls("setPowerPolicy"))[0].options);
 
   // ── Import and open a book: handed to the native side ─────────────────────
   await page.setInputFiles('input[type="file"]', await makePdf());
@@ -321,6 +335,12 @@ try {
   await waitFor(async () => (await native()).index >= 4, 15000, "native advancing");
   let mismatches = 0;
   let words = 0;
+  const raf0 = await ev(() => {
+    window.__raf = 0;
+    const real = window.requestAnimationFrame.bind(window);
+    window.requestAnimationFrame = (cb) => { window.__raf++; return real(cb); };
+    return performance.now();
+  });
   for (let k = 0; k < 20; k++) {
     const [n, u] = [await native(), await ui()];
     if (u.activeSeg !== n.index && u.activeSeg !== n.index - 1) mismatches++;
@@ -329,6 +349,8 @@ try {
   }
   check("highlight follows the native player's sentence", mismatches === 0, `${mismatches} of 20 samples off`);
   check("word highlight follows the native position", words > 5, `${words} of 20 samples with a word`);
+  const rafPerSec = await ev((t) => +((window.__raf / (performance.now() - t)) * 1000).toFixed(2), raf0);
+  check("no per-frame loop for the word highlight (animation frames per second)", rafPerSec < 5, `${rafPerSec}/s`);
   const atPlay = (await native()).index;
   await sleep(600);
   const saved = await savedPosition(bookId);
@@ -382,6 +404,13 @@ try {
   check("“Processor only” switches the native model's routing", true);
   await page.getByRole("combobox", { name: "Voice runs on" }).click();
   await page.getByRole("option", { name: /Automatic/ }).click();
+  await page.getByRole("combobox", { name: "Save the whole book in the background" }).click();
+  await page.getByRole("option", { name: "Always" }).click();
+  await waitFor(async () => (await calls("setPowerPolicy")).some((c) => c.options.backgroundSave === "always"), 3000, "setPowerPolicy always");
+  check("changing “Save the whole book in the background” reaches the native side", true, (await calls("setPowerPolicy")).map((c) => c.options.backgroundSave));
+  await page.getByRole("combobox", { name: "Save the whole book in the background" }).click();
+  await page.getByRole("option", { name: "Only while charging" }).click();
+  await waitFor(async () => (await calls("setPowerPolicy")).at(-1).options.backgroundSave === "charging", 3000, "setPowerPolicy charging");
 
   // ── Copy diagnostics includes the native log ──────────────────────────────
   await page.getByRole("button", { name: "Copy diagnostics" }).click();
@@ -412,6 +441,26 @@ try {
   await waitFor(async () => (await calls("saveBookOffline")).length > 0, 3000, "saveBookOffline");
   check("offline popover shows native saving and pauses/continues it", showsSaving, { stop: (await calls("stopSaving")).length, save: (await calls("saveBookOffline")).length });
   await page.keyboard.press("Escape");
+
+  // ── Unplugged: saving waits for the charger; "Save now anyway" overrides it ─
+  await ev(() => window.__native.setCharging(false));
+  await sleep(300);
+  await page.click('button[aria-label="Offline narration"]');
+  const waitingText = await page.locator("[data-radix-popper-content-wrapper]").filter({ hasText: "Saving is waiting" }).innerText();
+  const doneBefore = await ev(() => window.__native.done);
+  await sleep(1000);
+  const doneWhileHeld = (await ev(() => window.__native.done)) - doneBefore;
+  check(
+    "unplugged: the popover says saving waits for charging (and nothing is saved)",
+    /only while your iPhone is charging/.test(waitingText) && doneWhileHeld === 0,
+    { text: waitingText.split("\n").filter(Boolean).slice(0, 2).join(" / "), doneWhileHeld },
+  );
+  await page.getByRole("button", { name: "Save now anyway" }).click();
+  await waitFor(async () => (await calls("saveBookOffline")).some((c) => c.options.force === true), 3000, "saveBookOffline force");
+  await waitFor(async () => (await ev(() => window.__native.done)) > doneBefore, 3000, "saving again after Save now anyway");
+  check("“Save now anyway” saves without the charger", true, (await calls("saveBookOffline")).at(-1).options);
+  await page.keyboard.press("Escape");
+  await ev(() => window.__native.setCharging(true));
 
   // ── Reopen: the native side kept playing while the page was away ──────────
   // Like the app going to the background: the page is hidden (and saves its place),

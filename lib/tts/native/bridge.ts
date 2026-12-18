@@ -1,6 +1,7 @@
 "use client";
 
 import { registerPlugin, type PluginListenerHandle } from "@capacitor/core";
+import type { BackgroundSave, SaveHold } from "../power-policy";
 import type { ClipTiming } from "../timing";
 
 /**
@@ -41,7 +42,7 @@ export interface NativeStateEvent {
 export interface NativeProgressEvent {
   bookId: string;
   index: number;
-  /** Seconds into the sentence being heard (at 1×). */
+  /** Seconds into the sentence being heard (at 1×). Sent at most twice a second, only while the app is on screen. */
   position: number;
   /** Length of that sentence's speech in seconds (0 when unknown). */
   duration: number;
@@ -54,6 +55,8 @@ export interface NativeOfflineInfo {
   running: boolean;
   paused: boolean;
   voice: string;
+  /** Why saving is waiting (charger, setting, low power, heat); absent when it isn't. */
+  held?: SaveHold | null;
 }
 
 export interface NativeLoadBookOptions {
@@ -88,7 +91,8 @@ export interface NarrateAudioPlugin {
   setRouting(options: { mode: "auto" | "cpu" }): Promise<void>;
   prepareModel(): Promise<NativeModelInfo>;
   modelStatus(): Promise<NativeModelInfo>;
-  saveBookOffline(options: { bookId: string }): Promise<NativeOfflineInfo>;
+  /** `force`: save now even if the background-save setting would wait for the charger. */
+  saveBookOffline(options: { bookId: string; force?: boolean }): Promise<NativeOfflineInfo>;
   stopSaving(options: { bookId: string }): Promise<NativeOfflineInfo>;
   offlineProgress(options: { bookId: string }): Promise<NativeOfflineInfo>;
   deleteBook(options: { bookId: string }): Promise<void>;
@@ -100,6 +104,8 @@ export interface NarrateAudioPlugin {
   /** The word timings stored with a sentence's audio (Kokoro's phoneme durations); null until it's generated. */
   wordTimings(options: { bookId: string; index: number }): Promise<{ timing: ClipTiming | null }>;
   diagnostics(): Promise<{ text: string }>;
+  /** "Save the whole book in the background": only while charging / always / never (kept natively, applies before the page wakes). */
+  setPowerPolicy(options: { backgroundSave: BackgroundSave }): Promise<void>;
   addListener(event: "state", fn: (e: NativeStateEvent) => void): Promise<PluginListenerHandle>;
   addListener(event: "progress", fn: (e: NativeProgressEvent) => void): Promise<PluginListenerHandle>;
   addListener(event: "model", fn: (e: NativeModelInfo) => void): Promise<PluginListenerHandle>;

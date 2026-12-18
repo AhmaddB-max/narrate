@@ -5,6 +5,8 @@ import { logDiag, logSynth, registerDiagnosticsContext } from "@/lib/diagnostics
 import { isWebKit } from "@/lib/platform/webkit";
 import { useSettingsStore } from "@/lib/store/settings-store";
 import { getClip, putClip, putTiming } from "./clip-cache";
+import { noteGeneration, noteReload, registerEnergyProbe } from "../energy";
+import { restAfterMs, shouldRecycle, StrainMeter, type Strain } from "../power-policy";
 import type { ClipTiming } from "../timing";
 
 /**
@@ -65,14 +67,19 @@ const jobsByKey = new Map<string, Job>();
  * the same memory everything else uses, so the whole device eventually
  * stalls. Three guards:
  *  1. Recycle: after a batch of sentences, quietly restart the voice worker
- *     (the model loads from local storage in a few seconds) while sentences
- *     you're about to hear are already buffered. Restarting frees everything.
+ *     (the model loads from local storage in a few seconds). Restarting frees
+ *     everything, but each reload is itself a burst of work (heat, battery),
+ *     so it happens rarely and only when the chip was resting anyway: at the
+ *     start of the next read-ahead burst (see power-policy.ts shouldRecycle).
+ *     The page can't measure the graphics memory the runtime holds, so the
+ *     limit is a count of sentences.
  *  2. Pace: read-ahead work rests between sentences so the chip is never
- *     pinned at 100% and the screen keeps drawing.
+ *     pinned at 100% and the screen keeps drawing; rests grow when sentences
+ *     take far longer than usual (a warm or busy device, power-policy.ts).
  *  3. Watchdog: if one sentence takes absurdly long the chip is in trouble;
  *     stop it and carry on with the processor instead.
  */
-const RECYCLE_AFTER = { webgpu: 24, wasm: 150 } as const;
+const RECYCLE_AFTER = { webgpu: 96, wasm: 400 } as const;
 const WATCHDOG_MS = { webgpu: 20_000, wasm: 90_000 } as const;
 let currentDevice: "webgpu" | "wasm" = "wasm";
 let clipsSinceStart = 0;
@@ -83,7 +90,16 @@ let restTimer: ReturnType<typeof setTimeout> | null = null;
 /** When the worker last said anything (progress, ready, a clip): proof of life for the player's watchdog. */
 let lastActivityAt = 0;
 let runningSince = 0;
+/** When the last sentence finished (for "was the chip resting?"). */
+let lastJobEndAt = 0;
 let crashes: number[] = [];
+let loadedOnce = false;
+const strain = new StrainMeter();
+
+/** How strained the device seems (0 normal, 1 slow, 2 very slow): rests and read-ahead adapt to it. */
+export function currentStrain(): Strain {
+  return strain.level;
+}
 
 async function hasWebGPU(): Promise<boolean> {
   try {
@@ -121,6 +137,13 @@ registerDiagnosticsContext("Narrator", () => {
     silentForMs: lastActivityAt ? Math.round(performance.now() - lastActivityAt) : null,
   };
 });
+registerEnergyProbe("engine", () => ({
+  device: currentDevice,
+  strain: strain.level,
+  usualMsPerAudioSec: strain.baseline === null ? null : Math.round(strain.baseline),
+  recycleAfter: RECYCLE_AFTER[currentDevice],
+  sinceReload: clipsSinceStart,
+}));
 
 function clearTimers() {
   if (watchdog) clearTimeout(watchdog);
@@ -129,8 +152,11 @@ function clearTimers() {
 }
 
 /** Start (or restart) the worker. A quiet start reuses the stored model and doesn't change what the UI shows. */
-function startWorker(device: "webgpu" | "wasm", quiet = false) {
+function startWorker(device: "webgpu" | "wasm", quiet = false, reason = "start") {
   clearTimers();
+  // Every start after the first reloads the model: count it (each is a burst of work).
+  if (loadedOnce) noteReload(reason);
+  loadedOnce = true;
   worker?.terminate();
   currentDevice = device;
   quietStart = quiet;
@@ -168,7 +194,7 @@ function startWorker(device: "webgpu" | "wasm", quiet = false) {
       if (device === "webgpu" && !triedWasm) {
         // Some GPUs/browsers can't run it; the processor path always works.
         triedWasm = true;
-        startWorker("wasm");
+        startWorker("wasm", false, "graphics chip failed");
         return;
       }
       useKokoroStore.setState({ status: "error", error: m.message });
@@ -180,12 +206,21 @@ function startWorker(device: "webgpu" | "wasm", quiet = false) {
       watchdog = null;
       const job = running;
       running = null;
+      lastJobEndAt = performance.now();
       let restMs = 0;
       if (job && job.id === m.id) {
         jobsByKey.delete(job.key);
         if (m.type === "audio") {
           clipsSinceStart++;
           logSynth(m.ms, m.duration, job.text.length, currentDevice);
+          noteGeneration(m.ms, m.duration, job.priority === PRIORITY.background);
+          if (strain.add(m.ms, m.duration)) {
+            logDiag("strain", strain.level ? "Generation is much slower than usual; resting longer" : "Generation is back to its usual speed", {
+              level: strain.level,
+              msPerAudioSec: Math.round(m.ms / Math.max(0.05, m.duration)),
+              usual: Math.round(strain.baseline ?? 0),
+            });
+          }
           const blob = new Blob([m.mp3], { type: "audio/mpeg" });
           const secs = m.duration / Math.max(0.05, m.ms / 1000);
           const prev = useKokoroStore.getState().speed;
@@ -194,8 +229,8 @@ function startWorker(device: "webgpu" | "wasm", quiet = false) {
           const stored = m.timing ? putTiming(job.key, m.timing) : Promise.resolve();
           void putClip(job.key, blob);
           void stored.finally(() => job.resolve(blob));
-          // Rest for about half as long as the chip just worked (between 0.15 and 1.5 s).
-          if (currentDevice === "webgpu") restMs = Math.min(1500, Math.max(150, m.ms * 0.5));
+          // The graphics chip rests about half as long as it just worked; longer when strained.
+          restMs = restAfterMs(m.ms, currentDevice, strain.level);
         } else {
           logDiag("error", `Sentence failed: ${m.message}`, { chars: job.text.length });
           job.reject(new Error(m.message));
@@ -218,7 +253,7 @@ function startWorker(device: "webgpu" | "wasm", quiet = false) {
       running = null;
       if (stuck) queue.unshift(stuck);
       restarting = true;
-      startWorker(currentDevice, true);
+      startWorker(currentDevice, true, "crash");
       return;
     }
     restarting = false;
@@ -270,7 +305,7 @@ function recycle() {
   console.info(`[narrate] refreshing the voice worker after ${clipsSinceStart} sentences`);
   logDiag("recycle", undefined, { after: clipsSinceStart, device: currentDevice });
   restarting = true;
-  startWorker(currentDevice, true);
+  startWorker(currentDevice, true, "recycle");
 }
 
 function pump() {
@@ -281,19 +316,14 @@ function pump() {
     restTimer = null;
   }
   queue.sort((a, b) => a.priority - b.priority || a.id - b.id);
-  const limit = RECYCLE_AFTER[currentDevice];
-  const urgent = queue[0]?.priority === PRIORITY.now;
-  // Recycle while read-ahead is buffered; if someone is waiting, allow some slack first.
-  if (clipsSinceStart >= limit && (!urgent || clipsSinceStart >= limit * 2)) {
+  const next = queue[0];
+  if (!next) return; // nothing to do: the chip rests (no eager reload here; it may never be needed)
+  const priority = next.priority === PRIORITY.now ? "now" : next.priority === PRIORITY.soon ? "soon" : "background";
+  if (shouldRecycle({ made: clipsSinceStart, limit: RECYCLE_AFTER[currentDevice], priority, idleMs: performance.now() - lastJobEndAt })) {
     recycle();
     return;
   }
-  const job = queue.shift();
-  if (!job) {
-    // Idle with a used-up session: recycle now so the next burst starts fresh.
-    if (clipsSinceStart >= limit) recycle();
-    return;
-  }
+  const job = queue.shift()!;
   running = job;
   runningSince = performance.now();
   watchdog = setTimeout(() => {
@@ -306,7 +336,7 @@ function pump() {
     if (stuck) queue.unshift(stuck);
     triedWasm = true;
     restarting = true;
-    startWorker("wasm", false);
+    startWorker("wasm", false, "watchdog");
   }, WATCHDOG_MS[currentDevice]);
   worker.postMessage({ type: "synth", id: job.id, text: job.text, voice: job.voice });
 }
@@ -383,7 +413,7 @@ export function restartWorker(reason: string) {
   running = null;
   if (stuck) queue.unshift(stuck);
   restarting = true;
-  startWorker(currentDevice, useKokoroStore.getState().status === "ready");
+  startWorker(currentDevice, useKokoroStore.getState().status === "ready", "stuck");
 }
 
 /** The "Voice runs on" setting changed: move the model if it's already loaded somewhere else. */
@@ -397,6 +427,6 @@ export function applyDevicePreference() {
     running = null;
     if (stuck) queue.unshift(stuck);
     restarting = true;
-    startWorker(device, false);
+    startWorker(device, false, "device change");
   });
 }

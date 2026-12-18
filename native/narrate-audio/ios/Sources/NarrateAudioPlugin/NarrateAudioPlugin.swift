@@ -32,6 +32,7 @@ public class NarrateAudioPlugin: CAPPlugin, CAPBridgedPlugin {
         CAPPluginMethod(name: "diagnostics", returnType: CAPPluginReturnPromise),
         CAPPluginMethod(name: "setLexicon", returnType: CAPPluginReturnPromise),
         CAPPluginMethod(name: "wordTimings", returnType: CAPPluginReturnPromise),
+        CAPPluginMethod(name: "setPowerPolicy", returnType: CAPPluginReturnPromise),
     ]
 
     private var engine: NarrationEngine { NarrationEngine.shared }
@@ -185,8 +186,9 @@ public class NarrateAudioPlugin: CAPPlugin, CAPBridgedPlugin {
             call.reject("saveBookOffline needs bookId")
             return
         }
+        let force = call.getBool("force") ?? false
         onMain(call) {
-            self.engine.saveOffline(id)
+            self.engine.saveOffline(id, force: force)
             return self.engine.offlineInfo(id)
         }
     }
@@ -277,6 +279,17 @@ public class NarrateAudioPlugin: CAPPlugin, CAPBridgedPlugin {
                 await model.setLexicon(entries)
                 call.resolve()
             }
+        }
+    }
+
+    // MARK: Energy
+
+    /// Settings → Voice → "Save the whole book in the background": "charging" | "always" | "never".
+    @objc func setPowerPolicy(_ call: CAPPluginCall) {
+        let mode = call.getString("backgroundSave") ?? "charging"
+        onMain(call) {
+            self.engine.setBackgroundSave(mode)
+            return nil
         }
     }
 

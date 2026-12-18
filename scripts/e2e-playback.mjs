@@ -10,6 +10,12 @@
 // when the page becomes visible again, background auto-save filling
 // IndexedDB, the reading position being persisted, and "Copy diagnostics".
 //
+// Energy (docs/BRIEF-heat-battery.md): read-ahead works in bursts (generation
+// stops once the buffer is full and resumes at the low-water mark), nothing is
+// saved in the background while "Only while charging" is set and the device
+// isn't charging (the battery API is faked), no per-frame highlight loop, no
+// word work while the page is hidden, and the energy counters in diagnostics.
+//
 // Uses the globally installed `playwright` and `pdf-lib` packages.
 import { execSync } from "node:child_process";
 import { createReadStream, existsSync, mkdirSync, statSync, writeFileSync } from "node:fs";
@@ -125,6 +131,15 @@ const INIT = `
     };
     window.__freeze = () => { T.frozen = true; };
     window.__unfreeze = () => { T.frozen = false; for (const f of T.queue.splice(0)) realST(f, 0); };
+    // A fake battery (Chromium's navigator.getBattery), on battery until the test plugs it in.
+    const bat = new EventTarget();
+    Object.assign(bat, { charging: false, level: 0.8, chargingTime: Infinity, dischargingTime: 7200 });
+    Object.defineProperty(navigator, "getBattery", { configurable: true, value: () => Promise.resolve(bat) });
+    window.__setCharging = (c) => { bat.charging = c; bat.dispatchEvent(new Event("chargingchange")); };
+    // Count animation-frame requests (the old highlight asked for one every frame while playing).
+    const realRAF = window.requestAnimationFrame.bind(window);
+    window.__raf = 0;
+    window.requestAnimationFrame = (cb) => { window.__raf++; return realRAF(cb); };
     window.__setHidden = (h) => {
       Object.defineProperty(document, "visibilityState", { configurable: true, get: () => (h ? "hidden" : "visible") });
       Object.defineProperty(document, "hidden", { configurable: true, get: () => h });
@@ -202,7 +217,13 @@ try {
   const expected = (i) => Math.max(0.4, segs[i][0] * SECS_PER_CHAR) + (segs[i][1] ? 0.75 : segs[i][2] ? 0.32 : 0);
 
   // ── Phase 1: start + continuous playback ──────────────────────────────────
+  // Small read-ahead marks (listening seconds) so several bursts fit in this phase; on battery at first.
+  const HIGH = 30;
+  const LOW = 12;
+  const CHARGE_AT = 62_000;
+  await ev(([h, l]) => window.__narrateTest.setBufferOverride({ visible: { high: h, low: l } }), [HIGH, LOW]);
   await ev((r) => window.__narrateTest.settings.getState().set({ rate: r }), RATE);
+  check("background saving defaults to only while charging", (await ev(() => window.__narrateTest.settings.getState().backgroundSave)) === "charging");
   const t0 = await logClock();
   const clickAt = Date.now();
   await page.click('button[aria-label="Play"]');
@@ -224,13 +245,36 @@ try {
   let mismatches = 0;
   let samples = 0;
   let pauseTested = false;
+  let charging = false;
+  const onBattery = { samples: 0, running: 0, held: new Set(), backgroundSentences: 0 };
+  let chargedAt = 0;
+  let savingAfterCharge = null;
+  const rafStart = await ev(() => [window.__raf, performance.now()]);
+  let rafRate = null;
   const p1Start = Date.now();
   while (Date.now() - p1Start < 100_000) {
     const s = await state();
     samples++;
     if (s.status === "playing" && s.activeSeg !== s.index) mismatches++;
     const j = await job(bookId);
-    if (!pauseTested && j?.running && j.auto && j.done < j.total - 20) {
+    if (!charging) {
+      const e = await ev(() => window.__narrateTest.energy());
+      onBattery.samples++;
+      if (j?.running) onBattery.running++;
+      onBattery.held.add(j?.held ?? null);
+      onBattery.backgroundSentences = e.sentences.background;
+      if (Date.now() - p1Start >= CHARGE_AT) {
+        const [n, t] = await ev(() => [window.__raf, performance.now()]);
+        rafRate = +(((n - rafStart[0]) / (t - rafStart[1])) * 1000).toFixed(2);
+        charging = true;
+        chargedAt = Date.now();
+        results.onBattery = { ...onBattery, held: [...onBattery.held] };
+        await ev(() => window.__setCharging(true));
+      }
+    } else if (!savingAfterCharge && j?.running) {
+      savingAfterCharge = { ms: Date.now() - chargedAt, held: j.held ?? null };
+    }
+    if (charging && !pauseTested && j?.running && j.auto && j.done < j.total - 20) {
       // "Pause saving" from the offline popover, then "Continue saving".
       pauseTested = true;
       await page.click('button[aria-label="Offline narration"]');
@@ -250,6 +294,34 @@ try {
     await sleep(700);
   }
   if (!pauseTested) check("auto-save was running during playback (to test pausing)", false, await job(bookId));
+  check(
+    "on battery with “Only while charging”: no background saving",
+    onBattery.samples > 20 && onBattery.running === 0 && onBattery.backgroundSentences === 0 && results.onBattery.held.includes("charger"),
+    results.onBattery,
+  );
+  check("plugging in starts background saving", savingAfterCharge !== null && savingAfterCharge.ms < 5000, savingAfterCharge);
+  check("no per-frame loop while playing (animation frames per second)", rafRate !== null && rafRate < 5, `${rafRate}/s`);
+  {
+    // Burst, then rest: in the battery-only window, find each "full" and the next "refill".
+    const origin = await ev(() => performance.timeOrigin);
+    const synths = (await ev(() => window.__narrateTest.workerLog.filter((m) => m.type === "synth").map((m) => m.t))).map((t) => origin + t);
+    const evs = (await diagEvents()).filter((e) => (e.k === "readahead-full" || e.k === "readahead-refill") && e.t >= clickAt && e.t <= chargedAt);
+    const rests = [];
+    for (let k = 0; k < evs.length; k++) {
+      if (evs[k].k !== "readahead-full") continue;
+      const next = evs.slice(k + 1).find((e) => e.k === "readahead-refill");
+      const until = next ? next.t : chargedAt;
+      // Sentences already asked for when the buffer filled may still arrive in the first moments.
+      const during = synths.filter((t) => t > evs[k].t + 2000 && t < until).length;
+      rests.push({ fullAt: evs[k].d.bufferSecs, refillAt: next ? next.d.bufferSecs : null, restSecs: +((until - evs[k].t) / 1000).toFixed(1), synthsWhileResting: during });
+    }
+    const refills = rests.filter((r) => r.refillAt !== null);
+    results.bursts = { high: HIGH, low: LOW, rests, synthsTotalOnBattery: synths.filter((t) => t >= clickAt && t <= chargedAt).length };
+    console.log("bursts", results.bursts);
+    check("generation stops once the read-ahead is full", rests.length >= 2 && rests.every((r) => r.synthsWhileResting === 0 && r.fullAt >= HIGH), rests);
+    check("and resumes at the low-water mark", refills.length >= 1 && refills.every((r) => r.refillAt <= LOW && r.refillAt >= LOW - 4 && r.restSecs > 10), refills);
+  }
+  await ev(() => window.__narrateTest.setBufferOverride(null));
   const p1 = await logSince(t0);
   const changes = p1.filter((e) => e.e === "player" && e.status === "playing");
   const segTimes = [];
@@ -346,12 +418,14 @@ try {
     await ev(() => window.__narrateTest.setFake({ pause: true }));
     const before = await state();
     const tl = await logClock();
+    const wordsBefore = await ev(() => window.__wordLog.length);
     await ev(() => {
       window.__setHidden(true);
       window.__freeze();
     });
     await sleep(75_000);
     const during = await state();
+    const wordsWhileHidden = (await ev(() => window.__wordLog.length)) - wordsBefore;
     const lockedLog = await logSince(tl);
     await ev(() => {
       window.__unfreeze();
@@ -365,6 +439,7 @@ try {
     console.log("locked", results.locked);
     check("keeps playing with timers frozen and the worker suspended", advanced > 15 && during.status === "playing" && !during.paused, results.locked);
     check("crosses chunk boundaries without page timers", srcDuring >= 1, `${srcDuring} new chunks started from 'ended'`);
+    check("no word highlighting work while the page is hidden", wordsWhileHidden <= 1, `${wordsWhileHidden} word changes while hidden`);
   }
 
   // ── Phase 3: transport ────────────────────────────────────────────────────
@@ -539,6 +614,7 @@ try {
   }
 
   // ── Phase 9: position survives a reload ───────────────────────────────────
+  results.energyBeforeReload = await ev(() => window.__narrateTest.energy());
   {
     await page.click('button[aria-label="Pause"]').catch(() => {});
     await sleep(500);
@@ -561,6 +637,23 @@ try {
     for (const m of clip.matchAll(/^\s+\d{4}-\d\d-\d\d [\d:]+Z\s+(\S+)/gm)) kinds[m[1]] = (kinds[m[1]] ?? 0) + 1;
     results.diagnostics = { chars: clip.length, kinds };
     check("Copy diagnostics puts a report on the clipboard", /Narrate diagnostics/.test(clip) && /Events/.test(clip) && /Generation/.test(clip), results.diagnostics);
+    const energyLine = clip.split("\n").find((l) => l.trim().startsWith("Energy:")) ?? "";
+    const energy = await ev(() => window.__narrateTest.energy());
+    results.energy = energy;
+    console.log("energy", energy);
+    check(
+      "diagnostics include energy counters (generation per listening minute, reloads, buffer, battery)",
+      /genSecsPerListeningMin/.test(energyLine) &&
+        /reloads/.test(energyLine) &&
+        /charging/.test(energyLine) &&
+        energy.genSecsPerListeningMin > 0 &&
+        energy.listeningMin > 1 &&
+        // Kept across the reload (totals live in localStorage).
+        energy.sentences.readAhead >= results.energyBeforeReload.sentences.readAhead,
+      { perListeningMin: energy.genSecsPerListeningMin, readAheadOnly: energy.readAheadSecsPerListeningMin, reloads: energy.reloads, reasons: energy.reloadReasons, listeningMin: energy.listeningMin },
+    );
+    const saveSetting = await page.getByRole("combobox", { name: "Save the whole book in the background" }).innerText();
+    check("Settings shows 'Save the whole book in the background'", /Only while charging/.test(saveSetting), saveSetting);
     const voiceRunsOn = await page.getByRole("combobox", { name: "Voice runs on" }).innerText();
     check("Settings shows 'Voice runs on'", /Automatic/.test(voiceRunsOn), voiceRunsOn);
   }
