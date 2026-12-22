@@ -943,6 +943,48 @@ try {
     await p.screenshot({ path: path.join(OUT, "credits.png") });
     await ctx.close();
   }
+
+  // ── Phase 12: a voice slower than the listener: after every wait, the sentence heard is lit, word by word ─
+  {
+    const ctx = await browser.newContext({ serviceWorkers: "block", viewport: { width: 1280, height: 900 } });
+    await ctx.addInitScript(INIT);
+    const p = await ctx.newPage();
+    await p.goto(BASE);
+    await p.setInputFiles('input[type="file"]', pdf);
+    await p.waitForFunction(() => /^#edit-/.test(location.hash), null, { timeout: 30000 });
+    await p.evaluate(() => {
+      window.__narrateTest.setFake({ synthMs: 7000 });
+      window.__narrateTest.settings.getState().set({ rate: 2 });
+      location.hash = location.hash.replace("#edit-", "#book-");
+    });
+    await p.waitForSelector("[data-seg]");
+    await p.evaluate(() => {
+      const t = window.__narrateTest;
+      const seen = (window.__heard = { waits: 0, wrong: 0, samples: 0, words: {} });
+      t.player.subscribe((s, prev) => {
+        if (s.status === "loading" && prev.status === "playing") seen.waits++;
+        if (s.word && s.word !== prev.word) (seen.words[s.index] ??= []).push(s.word[0]);
+      });
+      setInterval(() => {
+        const h = t.narrator.session?.health();
+        if (h?.mode !== "playing" || t.audio.currentTime < 0.3) return;
+        seen.samples++;
+        seen.words[h.segment] ??= [];
+        const lit = document.querySelector('[data-active="true"]')?.getAttribute("data-seg");
+        if (t.player.getState().index !== h.segment || Number(lit) !== h.segment) seen.wrong++;
+      }, 50);
+    });
+    await p.click('button[aria-label="Play"]');
+    await sleep(60_000);
+    const heard = await p.evaluate(() => window.__heard);
+    const order = Object.keys(heard.words).map(Number).sort((a, b) => a - b).slice(0, -1); // the last may have just begun
+    const dark = order.filter((i) => !heard.words[i].length);
+    results.slowVoice = { waits: heard.waits, samples: heard.samples, wrong: heard.wrong, sentences: order.length, dark };
+    check("a slow voice does make the listener wait (or this phase proves nothing)", heard.waits >= 2, heard.waits);
+    check("after a wait, the sentence heard is the one lit", heard.samples > 100 && heard.wrong <= 1, `${heard.wrong} of ${heard.samples} samples off`);
+    check("after a wait, its words are followed too", order.length >= 4 && dark.length === 0, results.slowVoice);
+    await ctx.close();
+  }
 } catch (e) {
   failures.push(`crashed: ${e.message}`);
   console.error(e);

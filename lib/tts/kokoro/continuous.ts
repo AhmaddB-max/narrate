@@ -576,7 +576,12 @@ export class ContinuousSession implements ContinuousHandle {
       if (this.hasPlayed) logDiag("underrun", "Ran out of prepared narration", { at: this.cursor });
       this.mode = "waiting";
       this.modeSince = performance.now();
+      // The listener is at this sentence now, so the page must move there too: it ignores the
+      // words of any sentence but its own, and playChunk only announces a sentence that's new.
+      const moved = this.current !== this.cursor;
       this.current = this.cursor;
+      this.wordShown = -1;
+      if (moved) this.cb.onSegment(this.cursor);
       this.cb.onWaiting();
     }
     if (!this.bridging) {
