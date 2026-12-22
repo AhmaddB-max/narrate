@@ -60,7 +60,9 @@ export interface NativeOfflineInfo {
   held?: SaveHold | null;
   /** "Prepare whole book now" is under way for this book (full speed, see prepareBook). */
   preparing?: boolean;
-  /** While preparing: seconds of work left, from this device's measured speed. */
+  /** Hot: saving goes on, but slowly. */
+  slow?: boolean;
+  /** Seconds left, from this device's measured speed (rests included). */
   etaSeconds?: number;
   /** While preparing: sentences made since it started, and for how long it has run. */
   preparedThisRun?: number;

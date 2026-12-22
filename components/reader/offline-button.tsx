@@ -90,11 +90,14 @@ export function OfflineButton({ bookId, index }: { bookId: string; index: Narrat
     setting: "Saving whole books in the background is off in Settings. As you listen, the next few minutes are always prepared.",
     strain: `Saving is resting because your ${device} is working hard. It carries on by itself.`,
     "low-power": "Saving waits while Low Power Mode is on. As you listen, the next few minutes are still prepared.",
-    thermal: "Saving waits until your iPhone cools down. As you listen, the next minute or so is still prepared.",
+    thermal: "Your iPhone is very hot, so saving waits until it cools down and then carries on by itself. You can keep listening.",
   };
   const voiceName = KOKORO_VOICES.find((v) => v.id === voice)?.name ?? voice;
   // Rough time left: remaining audio divided by how much faster than real time this device generates.
-  const remainingMinutes = speed ? ((1 - done / Math.max(1, total)) * index.totalWords) / WORDS_PER_MINUTE / speed : null;
+  const remainingMinutes = job?.etaSeconds ? job.etaSeconds / 60 : speed && !native ? ((1 - done / Math.max(1, total)) * index.totalWords) / WORDS_PER_MINUTE / speed : null;
+  /** Long books move slowly: one decimal at first, so it can be seen moving. */
+  const pctText = pct < 10 && done > 0 && !complete ? `${((done / total) * 100).toFixed(1)}%` : `${pct}%`;
+  const showPct = running || (!complete && done > 0);
 
   if (native && onMac) {
     return (
@@ -139,9 +142,9 @@ export function OfflineButton({ bookId, index }: { bookId: string; index: Narrat
         }
       >
         <PopoverTrigger asChild>
-          <Button variant="quiet" size={running ? "sm" : "icon"} aria-label="Offline narration" className={running ? "tabular-nums max-sm:size-9 max-sm:px-0" : undefined}>
-            {complete ? <CircleCheckIcon className="text-primary" /> : <CloudDownloadIcon />}
-            {running && <span className="hidden text-xs sm:inline">{pct}%</span>}
+          <Button variant="quiet" size={showPct ? "sm" : "icon"} aria-label="Offline narration" className={showPct ? "gap-1 tabular-nums max-sm:h-9 max-sm:px-1.5" : undefined}>
+            {complete ? <CircleCheckIcon className="text-primary" /> : <CloudDownloadIcon className={running ? "text-primary" : undefined} />}
+            {showPct && <span className="text-xs">{pctText}</span>}
           </Button>
         </PopoverTrigger>
       </Tooltip>
@@ -152,6 +155,8 @@ export function OfflineButton({ bookId, index }: { bookId: string; index: Narrat
         <p className="mt-1 text-xs leading-relaxed text-muted-foreground">
           {held
             ? heldText[held]
+            : running && job?.slow
+            ? "Your iPhone is warm, so saving goes slowly while it cools down. You can already listen."
             : complete
             ? `Every sentence is stored on this device in ${voiceName}'s voice. It plays in airplane mode at any speed.`
             : running && job?.auto
@@ -166,8 +171,16 @@ export function OfflineButton({ bookId, index }: { bookId: string; index: Narrat
         </p>
         <div className="mt-4 flex items-center gap-3">
           <Progress value={pct} aria-label="Saved for offline" />
-          <span className="w-10 text-right text-xs text-muted-foreground tabular-nums">{pct}%</span>
+          <span className="w-10 text-right text-xs text-muted-foreground tabular-nums">{pctText}</span>
         </div>
+        {!complete && done > 0 && (
+          <p className="mt-2 text-xs text-muted-foreground tabular-nums">
+            {done.toLocaleString("en")} of {total.toLocaleString("en")} sentences saved
+          </p>
+        )}
+        {native && running && (
+          <p className="mt-2 text-xs text-muted-foreground">Keep Narrate open and charging. The screen stays on by itself until it&apos;s done.</p>
+        )}
         {running && remainingMinutes !== null && (
           <p className="mt-2 text-xs text-muted-foreground">About {formatDuration(remainingMinutes)} to go on this device.</p>
         )}

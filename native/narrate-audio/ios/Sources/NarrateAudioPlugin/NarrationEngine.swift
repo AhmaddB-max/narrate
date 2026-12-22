@@ -133,6 +133,11 @@ final class NarrationEngine {
     private var refilling = true
     /// Don't start another non-urgent sentence before this (rests when the device is warm).
     private var restUntil: Date?
+    /// The same for saving the rest of a book, which rests far more (see `saveRest`).
+    private var savingRestUntil: Date?
+    /// Grows each time saving a book made the iPhone hot, so the next stretch is gentler (1 to 4).
+    private var heatCaution = 1.0
+    private var lastHot: Date?
     /// The generator's wait, cut short by `poke()` when something changes.
     private var wakeWaiter: CheckedContinuation<Void, Never>?
     /// Counters for diagnostics (this launch).
@@ -358,6 +363,7 @@ final class NarrationEngine {
         inFlightWork?.cancel()
         nowPlaying.clear()
         updatePrepareActivity()
+        updateKeepAwake()
         emitState()
     }
 
@@ -835,8 +841,9 @@ final class NarrationEngine {
             while !Task.isCancelled {
                 guard let self else { return }
                 if let job = self.nextJob() {
-                    if !job.urgent, let until = self.restUntil, until.timeIntervalSinceNow > 0 {
-                        await self.sleepUntilPoked(until.timeIntervalSinceNow)
+                    let rest = (job.ahead ? self.restUntil : self.savingRestUntil ?? self.restUntil).map { $0.timeIntervalSince(Date()) } ?? 0
+                    if !job.urgent, rest > 0.01 {
+                        await self.sleepUntilPoked(rest)
                         continue
                     }
                     let started = Date()
@@ -881,13 +888,31 @@ final class NarrationEngine {
         if preparing.contains(job.bookId) {
             // "Prepare whole book now": no rests (a seriously hot chip holds it in saveHold instead).
             restUntil = nil
+            savingRestUntil = nil
             finishPreparingIfDone()
             return
         }
-        var factor = targets().restFactor
-        // Saving the rest of the book while merely warm: let the chip breathe between sentences.
-        if !job.ahead && thermal == .fair { factor = max(factor, 0.5) }
-        restUntil = factor > 0 && !job.urgent ? Date().addingTimeInterval(min(20, seconds * factor)) : nil
+        if job.ahead {
+            let factor = targets().restFactor
+            restUntil = factor > 0 && !job.urgent ? Date().addingTimeInterval(min(20, seconds * factor)) : nil
+        } else {
+            savingRestUntil = Date().addingTimeInterval(min(30, seconds * saveRest()))
+        }
+    }
+
+    /// Saving a whole book is hours of work. Flat out, an iPhone gets hot within minutes and has to
+    /// stop, so it's paced: this much rest after each passage, as a multiple of the work it took.
+    /// Hot, it goes on at a crawl (about a tenth of the time), which lets the iPhone cool down.
+    private func saveRest() -> Double {
+        if heatCaution > 1, thermal == .nominal, let hot = lastHot, Date().timeIntervalSince(hot) > 900 {
+            heatCaution = max(1, heatCaution / 2)
+            lastHot = Date()
+        }
+        switch thermal {
+        case .nominal: return 0.6 * heatCaution
+        case .fair: return 1.5 * heatCaution
+        default: return 8 * heatCaution
+        }
     }
 
     private struct Job {
@@ -985,7 +1010,8 @@ final class NarrationEngine {
         if !forced && backgroundSave == .never { return "setting" }
         if !forced && backgroundSave == .charging && !charging { return "charger" }
         if lowPower { return "low-power" }
-        if thermal == .serious || thermal == .critical { return "thermal" }
+        // Hot, it only slows down (`saveRest`); very hot, it waits.
+        if thermal == .critical { return "thermal" }
         return nil
     }
 
@@ -1023,7 +1049,11 @@ final class NarrationEngine {
         guard before.0 != charging || before.1 != lowPower || before.2 != thermal else { return }
         NativeLog.shared.log(
             "power", nil, ["charging": charging, "lowPower": lowPower, "thermal": Self.thermalName(thermal)])
-        if thermal != .nominal && thermal != .fair { restUntil = nil }
+        if before.2 != thermal && (thermal == .serious || thermal == .critical) {
+            restUntil = nil
+            heatCaution = min(4, heatCaution * 2)
+            lastHot = Date()
+        }
         poke()
         emitOffline(force: true)
     }
@@ -1196,6 +1226,11 @@ final class NarrationEngine {
             "bookId": id, "done": saved, "total": b.count, "running": running, "paused": paused, "voice": voice,
         ]
         if let hold, hold != "paused", !complete { d["held"] = hold }
+        if running && !preparing.contains(id) {
+            if thermal == .serious { d["slow"] = true }
+            // Time left at the pace it's really going, rests included.
+            if let w = workPerSecond, let a = audio { d["etaSeconds"] = (a.secondsToMake * w * (1 + saveRest())).rounded() }
+        }
         if preparing.contains(id) && !complete {
             d["preparing"] = true
             // Time left from the measured speed of this device (seconds of work per second of speech).
@@ -1206,6 +1241,15 @@ final class NarrationEngine {
             }
         }
         return d
+    }
+
+    /// iOS stops the app soon after the screen locks (unless it's reading aloud), so the screen
+    /// stays on while a book is being saved on the charger.
+    private func updateKeepAwake() {
+        var on = false
+        if let b = book, charging, modelInfo?.status == .ready { on = (audio?.savedCount ?? 0) < b.count && saveHold(b.id) == nil }
+        let app = UIApplication.shared
+        if app.isIdleTimerDisabled != on { app.isIdleTimerDisabled = on }
     }
 
     /// "Prepare whole book now" (the Mac): generate every sentence at full speed. The book
@@ -1558,6 +1602,7 @@ final class NarrationEngine {
     }
 
     private func emitOffline(force: Bool) {
+        updateKeepAwake()
         guard let b = book, foreground || force else { return }
         let now = Date().timeIntervalSince1970
         if !force && now - lastOfflineEmit < 1 { return }

@@ -80,7 +80,9 @@
   --ring: #24477a;
   --highlight: rgb(242 201 76 / 0.45);
   --highlight-strong: #c99a16;
-  --word: rgb(36 71 122 / 0.12);
+  /* The spoken word is the bright one; its sentence only gets a trace of the colour. */
+  --word: #f5cb45;
+  --sentence: rgb(242 201 76 / 0.17);
   /* The pen that underlines the word being said. */
   --pen: #24477a;
   --shadow-float: 0 1px 2px rgb(27 34 51 / 0.06), 0 8px 28px -6px rgb(27 34 51 / 0.16);
@@ -108,7 +110,8 @@
   --ring: #9db8ea;
   --highlight: rgb(242 201 76 / 0.2);
   --highlight-strong: #e9c75a;
-  --word: rgb(157 184 234 / 0.16);
+  --word: rgb(233 193 72 / 0.52);
+  --sentence: rgb(242 201 76 / 0.09);
   --pen: #b7cdf2;
   --shadow-float: 0 1px 2px rgb(0 0 0 / 0.3), 0 10px 32px -8px rgb(0 0 0 / 0.6);
 }
@@ -175,14 +178,27 @@
   text-decoration: underline dotted color-mix(in oklab, var(--primary) 55%, transparent);
   text-underline-offset: 0.3em;
 }
-/* The word being said: a light ink tint and an ink underline (no layout change, so no reflow or flicker). */
-::highlight(narrate-word) {
-  background-color: var(--word);
-  text-decoration-line: underline;
-  text-decoration-color: var(--pen);
-  text-decoration-thickness: 0.1em;
-  text-underline-offset: 0.24em;
-  text-decoration-skip-ink: none;
+/* While words are followed, the sentence steps back so the word stands out. */
+[data-follow-words] .seg[data-active="true"] {
+  background-image: linear-gradient(var(--sentence), var(--sentence));
+}
+.word-stage {
+  position: relative;
+  isolation: isolate;
+}
+/* The word being said (components/reader/mark-word.ts places these behind the text). */
+.word-mark {
+  position: absolute;
+  top: 0;
+  left: 0;
+  z-index: -1;
+  margin: 0 -0.12em;
+  padding: 0 0.12em;
+  box-sizing: content-box;
+  border-radius: 4px;
+  background: var(--word);
+  box-shadow: 0 0.12em 0 -0.02em var(--pen);
+  pointer-events: none;
 }
 
 /* ── Now playing ─────────────────────────────────────────────────────────── */
@@ -197,7 +213,7 @@
 }
 .now-word {
   border-radius: 3px;
-  background: var(--highlight);
+  background: var(--word);
   color: var(--foreground);
   text-decoration: underline 0.09em var(--pen);
   text-underline-offset: 0.24em;

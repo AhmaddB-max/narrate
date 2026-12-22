@@ -38,6 +38,7 @@ import { isNativeApp } from "@/lib/platform/native";
 import { cn, copyText, isTypingTarget } from "@/lib/utils";
 import { hrefFor, takeIntent } from "@/lib/router";
 import type { Bookmark } from "@/types/book";
+import { markWord } from "./mark-word";
 import { ChapterText } from "./chapter-text";
 import { ContentsPanel } from "./contents-panel";
 import { ExplanationPanel, type ExplainTarget } from "./explanation-panel";
@@ -80,8 +81,11 @@ export function ReaderView({ id }: { id: string }) {
   /** The word being given a pronunciation fix ("" to type one), or null when the dialog is closed. */
   const [fixWord, setFixWord] = useState<string | null>(null);
   const { setTheme } = useTheme();
+  const wordHighlight = useSettingsStore((s) => s.wordHighlight);
 
   const proseRef = useRef<HTMLDivElement>(null);
+  /** Holds the marks behind the spoken word (React leaves its contents alone). */
+  const wordLayerRef = useRef<HTMLDivElement>(null);
   const mainRef = useRef<HTMLElement>(null);
   const loadedIndex = useRef<NarrationIndex | null>(null);
   const activeEl = useRef<HTMLElement | null>(null);
@@ -103,18 +107,7 @@ export function ReaderView({ id }: { id: string }) {
       activeEl.current = el;
       el?.setAttribute("data-active", "true");
 
-      // Word-level highlight via the CSS Custom Highlight API (no DOM mutation).
-      const highlights = typeof CSS !== "undefined" ? (CSS as unknown as { highlights?: Map<string, unknown> }).highlights : undefined;
-      if (highlights) {
-        const textNode = el?.firstChild;
-        if (word && textNode && textNode.nodeType === Node.TEXT_NODE && st === "playing") {
-          const len = textNode.textContent?.length ?? 0;
-          const range = document.createRange();
-          range.setStart(textNode, Math.min(word[0], len));
-          range.setEnd(textNode, Math.min(word[1], len));
-          highlights.set("narrate-word", new (window as unknown as { Highlight: new (r: Range) => unknown }).Highlight(range));
-        } else highlights.delete("narrate-word");
-      }
+      if (wordLayerRef.current) markWord(wordLayerRef.current, st === "playing" ? el : null, word);
 
       if (opts.scroll && el && useSettingsStore.getState().followNarration) {
         const r = el.getBoundingClientRect();
@@ -222,6 +215,15 @@ export function ReaderView({ id }: { id: string }) {
       applyHighlight({ scroll: s.index !== prev.index && following && s.status !== "idle" });
     });
   }, [index, applyHighlight]);
+
+  // The marks are placed by position, so place them again when the text moves (size, font, rotation, an edit).
+  useEffect(() => {
+    const root = proseRef.current;
+    if (!root || typeof ResizeObserver === "undefined") return;
+    const ro = new ResizeObserver(() => applyHighlight());
+    ro.observe(root);
+    return () => ro.disconnect();
+  }, [applyHighlight, book, viewChapter]);
 
   // Re-apply after the visible chapter renders.
   useLayoutEffect(() => {
@@ -588,6 +590,8 @@ export function ReaderView({ id }: { id: string }) {
 
           <div
             ref={proseRef}
+            className="word-stage"
+            data-follow-words={wordHighlight ? "" : undefined}
             onClick={(e) => {
               const sel = window.getSelection();
               if (sel && !sel.isCollapsed) return;
@@ -598,6 +602,7 @@ export function ReaderView({ id }: { id: string }) {
               }
             }}
           >
+            <div ref={wordLayerRef} aria-hidden="true" />
             <ChapterText key={chapter.id} chapter={chapter} index={index} bookmarked={bookmarkSegments} />
           </div>
 

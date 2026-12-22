@@ -644,7 +644,13 @@ const ui = () =>
     return {
       activeSeg: active ? Number(active.getAttribute("data-seg")) : null,
       button: play?.getAttribute("aria-label") ?? null,
-      word: Boolean(CSS.highlights?.has("narrate-word")),
+      // The mark must be there to see: a box behind the active sentence, in a solid enough colour.
+      word: [...document.querySelectorAll(".word-mark")].some((m) => {
+        const r = m.getBoundingClientRect();
+        const lines = active ? [...active.getClientRects()] : [];
+        const alpha = Number(/rgba\(.*, ([\d.]+)\)/.exec(getComputedStyle(m).backgroundColor)?.[1] ?? 1);
+        return r.width > 5 && r.height > 10 && alpha >= 0.4 && lines.some((l) => r.top < l.bottom && r.bottom > l.top && r.left < l.right + 4 && r.right > l.left - 4);
+      }),
     };
   });
 const savedPosition = (id) => ev((id) => JSON.parse(localStorage.getItem("narrate-progress") ?? "{}").state?.progress?.[id]?.position ?? null, id);
