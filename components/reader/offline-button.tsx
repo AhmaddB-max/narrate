@@ -98,6 +98,9 @@ export function OfflineButton({ bookId, index }: { bookId: string; index: Narrat
   /** Long books move slowly: one decimal at first, so it can be seen moving. */
   const pctText = pct < 10 && done > 0 && !complete ? `${((done / total) * 100).toFixed(1)}%` : `${pct}%`;
   const showPct = running || (!complete && done > 0);
+  /** What counts for the listener isn't the whole book but how far they could go with no connection right now. */
+  const readyMinutes = !complete && job?.voice === voice && job?.readySeconds !== undefined ? job.readySeconds / 60 : null;
+  const ready = readyMinutes !== null && readyMinutes >= 1 ? formatDuration(readyMinutes) : null;
 
   if (native && onMac) {
     return (
@@ -144,19 +147,21 @@ export function OfflineButton({ bookId, index }: { bookId: string; index: Narrat
         <PopoverTrigger asChild>
           <Button variant="quiet" size={showPct ? "sm" : "icon"} aria-label="Offline narration" className={showPct ? "gap-1 tabular-nums max-sm:h-9 max-sm:px-1.5" : undefined}>
             {complete ? <CircleCheckIcon className="text-primary" /> : <CloudDownloadIcon className={running ? "text-primary" : undefined} />}
-            {showPct && <span className="text-xs">{pctText}</span>}
+            {showPct && <span className="text-xs whitespace-nowrap">{ready ?? pctText}</span>}
           </Button>
         </PopoverTrigger>
       </Tooltip>
       <PopoverContent align="end" className="w-80">
         <p className="text-sm font-medium">
-          {complete ? "Ready to listen offline" : running ? "Saving this book" : held ? "Saving is waiting" : "Listen without a connection"}
+          {complete ? "Ready to listen offline" : ready ? `The next ${ready} are ready` : running ? "Saving this book" : held ? "Saving is waiting" : "Listen without a connection"}
         </p>
         <p className="mt-1 text-xs leading-relaxed text-muted-foreground">
           {held
             ? heldText[held]
             : running && job?.slow
             ? "Your iPhone is warm, so saving goes slowly while it cools down. You can already listen."
+            : ready
+            ? "Start listening now: that much plays with no connection. The rest is added in the background, always ahead of you, so there's no need to wait for the whole book."
             : complete
             ? `Every sentence is stored on this device in ${voiceName}'s voice. It plays in airplane mode at any speed.`
             : running && job?.auto
@@ -182,7 +187,7 @@ export function OfflineButton({ bookId, index }: { bookId: string; index: Narrat
           <p className="mt-2 text-xs text-muted-foreground">Keep Narrate open and charging. The screen stays on by itself until it&apos;s done.</p>
         )}
         {running && remainingMinutes !== null && (
-          <p className="mt-2 text-xs text-muted-foreground">About {formatDuration(remainingMinutes)} to go on this device.</p>
+          <p className="mt-2 text-xs text-muted-foreground">{native ? `The whole book, if you want all of it: about ${formatDuration(remainingMinutes)} more.` : `About ${formatDuration(remainingMinutes)} to go on this device.`}</p>
         )}
         {job?.error && <p className="mt-2 text-xs text-destructive">{job.error}</p>}
         {!complete && (

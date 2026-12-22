@@ -900,6 +900,14 @@ final class NarrationEngine {
         }
     }
 
+    private static let sprintSeconds = 3600.0
+
+    /// Listening time (at the current speed) stored from the listener's place on, without a gap.
+    private func secondsAhead() -> Double {
+        guard let b = book, let a = audio, b.count > 0 else { return 0 }
+        return a.buffered(from: min(max(0, index), b.count - 1), limit: .infinity, rate: Double(rate)).seconds
+    }
+
     /// Saving a whole book is hours of work. Flat out, an iPhone gets hot within minutes and has to
     /// stop, so it's paced: this much rest after each passage, as a multiple of the work it took.
     /// Hot, it goes on at a crawl (about a tenth of the time), which lets the iPhone cool down.
@@ -908,6 +916,8 @@ final class NarrationEngine {
             heatCaution = max(1, heatCaution / 2)
             lastHot = Date()
         }
+        // What's heard next matters most: the first hour from the listener's place is made (nearly) flat out.
+        if (thermal == .nominal || thermal == .fair) && secondsAhead() < Self.sprintSeconds { return thermal == .fair ? 0.3 : 0 }
         switch thermal {
         case .nominal: return 0.6 * heatCaution
         case .fair: return 1.5 * heatCaution
@@ -1226,10 +1236,18 @@ final class NarrationEngine {
             "bookId": id, "done": saved, "total": b.count, "running": running, "paused": paused, "voice": voice,
         ]
         if let hold, hold != "paused", !complete { d["held"] = hold }
+        if !complete {
+            let ahead = secondsAhead()
+            if ahead.isFinite { d["readySeconds"] = ahead.rounded() }
+        }
         if running && !preparing.contains(id) {
             if thermal == .serious { d["slow"] = true }
             // Time left at the pace it's really going, rests included.
-            if let w = workPerSecond, let a = audio { d["etaSeconds"] = (a.secondsToMake * w * (1 + saveRest())).rounded() }
+            if let w = workPerSecond, let a = audio { 
+                // (For the whole book: the first hour's sprint doesn't last.)
+                let rest = max(saveRest(), (thermal == .fair ? 1.5 : 0.6) * heatCaution)
+                d["etaSeconds"] = (a.secondsToMake * w * (1 + rest)).rounded()
+            }
         }
         if preparing.contains(id) && !complete {
             d["preparing"] = true

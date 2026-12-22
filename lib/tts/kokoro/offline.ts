@@ -44,6 +44,8 @@ interface OfflineJob {
   error?: string;
   /** iPhone app on a Mac: "Prepare whole book now" is under way (full speed). */
   preparing?: boolean;
+  /** iPhone app: listening time ready from the listener's place on. */
+  readySeconds?: number;
   /** iPhone app: hot, so saving goes on slowly. */
   slow?: boolean;
   /** iPhone app: seconds left, from the measured speed. */

@@ -534,6 +534,7 @@ class NativeNarration {
             preparing: Boolean(o.preparing),
             etaSeconds: o.etaSeconds,
             slow: Boolean(o.slow),
+            readySeconds: o.readySeconds,
           },
         },
         paused,

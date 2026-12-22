@@ -247,7 +247,7 @@ const MOCK = `
     const forced = !!M.forced[b.bookId];
     const preparing = !!M.preparing[b.bookId] && M.done < total;
     const held = paused || M.done >= total || preparing ? null : !forced && M.policy === "never" ? "setting" : !forced && M.policy === "charging" && !M.charging ? "charger" : null;
-    return { bookId: b.bookId, done: M.done, total, running: !paused && !held && M.done < total && M.model.status === "ready", paused, voice: M.voice, ...(held ? { held } : {}), ...(preparing ? { preparing: true, etaSeconds: (total - M.done) * 30 } : {}) };
+    return { bookId: b.bookId, done: M.done, total, running: !paused && !held && M.done < total && M.model.status === "ready", paused, voice: M.voice, ...(held ? { held } : {}), ...(M.done < total && M.done > 0 ? { readySeconds: M.done * 60 } : {}), ...(preparing ? { preparing: true, etaSeconds: (total - M.done) * 30 } : {}) };
   };
   // "Prepare whole book now": one passage every 150 ms, playing or not, until the book is done.
   const prepRun = () => {
