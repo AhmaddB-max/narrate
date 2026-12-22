@@ -839,7 +839,7 @@ try {
   await ev(() => window.__native.setCharging(false));
   await sleep(300);
   await page.click('button[aria-label="Offline narration"]');
-  const waitingText = await page.locator("[data-radix-popper-content-wrapper]").filter({ hasText: "Saving is waiting" }).innerText();
+  const waitingText = await page.locator("[data-radix-popper-content-wrapper]").filter({ hasText: "only while your iPhone is charging" }).innerText();
   const doneBefore = await ev(() => window.__native.done);
   await sleep(1000);
   const doneWhileHeld = (await ev(() => window.__native.done)) - doneBefore;
