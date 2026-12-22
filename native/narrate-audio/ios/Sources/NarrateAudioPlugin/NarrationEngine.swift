@@ -884,7 +884,8 @@ final class NarrationEngine: @unchecked Sendable {
     /// Counters, and a rest before the next sentence when the device is warm.
     private func generated(_ job: Job, seconds: Double) {
         let work = seconds / max(0.5, job.speech.passage.seconds)
-        workPerSecond = workPerSecond.map { $0 * 0.9 + work * 0.1 } ?? work
+        // (The very first pass is far slower than the rest: the voice is still warming up.)
+        if aheadCount + backgroundCount > 0 { workPerSecond = workPerSecond.map { $0 * 0.9 + work * 0.1 } ?? work }
         if job.ahead {
             aheadWork += seconds
             aheadCount += 1
@@ -923,8 +924,12 @@ final class NarrationEngine: @unchecked Sendable {
             heatCaution = max(1, heatCaution / 2)
             lastHot = Date()
         }
-        // What's heard next matters most: the first hour from the listener's place is made (nearly) flat out.
-        if (thermal == .nominal || thermal == .fair) && secondsAhead() < Self.sprintSeconds { return thermal == .fair ? 0.3 : 0 }
+        // What's heard next matters most: from the listener's place on, an hour is made flat out while the
+        // iPhone is cool, but only ten minutes (and with short rests) when it's warm already: a sprint from
+        // there makes it hot within half a minute.
+        let ahead = secondsAhead()
+        if thermal == .nominal && ahead < Self.sprintSeconds { return 0 }
+        if thermal == .fair && ahead < 600 { return 0.3 }
         switch thermal {
         case .nominal: return 0.6 * heatCaution
         case .fair: return 1.5 * heatCaution
@@ -1250,9 +1255,9 @@ final class NarrationEngine: @unchecked Sendable {
         if running && !preparing.contains(id) {
             if thermal == .serious { d["slow"] = true }
             // Time left at the pace it's really going, rests included.
-            if let w = workPerSecond, let a = audio { 
-                // (For the whole book: the first hour's sprint doesn't last.)
-                let rest = max(saveRest(), (thermal == .fair ? 1.5 : 0.6) * heatCaution)
+            if aheadCount + backgroundCount >= 6, let w = workPerSecond, let a = audio {
+                // (At the usual pace: neither the first sprint nor a crawl while hot lasts.)
+                let rest = (thermal == .nominal ? 0.6 : 1.5) * min(2, heatCaution)
                 d["etaSeconds"] = (a.secondsToMake * w * (1 + rest)).rounded()
             }
         }
