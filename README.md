@@ -31,15 +31,17 @@ With no keys configured, Narrate is fully usable. It narrates with your device's
 
 ### The natural narrator (free, on-device)
 
-Narrate runs [Kokoro-82M](https://github.com/hexgrad/kokoro) (Apache-2.0) in a Web Worker through `kokoro-js`. It uses WebGPU where available (fp32, ~330 MB one-time download) and otherwise WebAssembly (q8, ~95 MB). After the first download the model lives in the browser's storage and needs no network.
+Narrate runs [Kokoro-82M](https://github.com/hexgrad/kokoro) (Apache-2.0) in a Web Worker through Transformers.js, the way `kokoro-js` does. It uses WebGPU where available (fp32, ~330 MB one-time download) and otherwise WebAssembly (q8, ~95 MB). After the first download the model lives in the browser's storage and needs no network.
 
-- Each sentence is generated **once at 1× speed**, compressed to MP3 (64 kbps), and stored in IndexedDB under `book | voice | hash(sentence)`. Replays, rewinds and speed changes never regenerate anything: speed is applied at playback with pitch preserved.
+- **How it knows what to say.** Narrate turns text into sounds itself (`lib/text/speech`): numbers, dates and abbreviations are written out, words are looked up in a dictionary, words with two readings ("read", "live") are decided from the sentence, and unknown names go through a small letter-to-sound model. The website, the iPhone and the Mac all use it.
+- **How it gets its melody.** The voice only plans intonation within the text it is given in one go, so sentences are spoken in *passages* of two to five (up to 15 seconds, `lib/tts/passages.ts`), then cut apart in the silences between them using the voice's own timing of every sound. If a passage can't be cut, its sentences are spoken one by one. Pauses after sentences, paragraphs and titles follow a human narrator's.
+- Each passage is generated **once**, compressed to one MP3 per sentence (64 kbps), and stored in IndexedDB under `book | voice | passage.n`. Replays, rewinds and speed changes never regenerate anything: speed is applied at playback with pitch preserved. When you jump to a sentence that isn't ready, a short starter passage is made first so sound begins quickly. Audio from versions before passages is removed when its book is opened, and made again.
 - While you listen, narration is generated ahead in bursts: up to about four minutes of listening, then nothing until less than a minute and a half is left, so the chip rests most of the time. The rest of the book is saved in the background **only while the device is charging** by default (Settings → Voice → "Save the whole book in the background": Only while charging / Always / Never); the cloud icon in the reader shows it and has **Save now anyway**. Generation backs off when it gets much slower than usual (a warm or busy device). Settings → Voice → Copy diagnostics includes energy counters (seconds of generation per minute of listening, model reloads, the buffer, battery). See `lib/tts/power-policy.ts`; `npm run test:power` checks the rules.
 - Rough storage: ~30 MB per hour of narration.
-- Voices: Heart (A) and Bella (A−) are the best; male voices top out at C+ in Kokoro's own grading.
+- Voices: Heart (A) and Bella (A−) are the best; male voices top out at C+ in Kokoro's own grading. "Heart, livelier" is Narrate's own blend: Heart's voice with 35 % of another voice's melody (`lib/tts/kokoro/voices.ts`).
 - If the model can't be downloaded, narration falls back to the device's voice for that session.
 
-The offline app's service worker precaches the app, fonts, pdf.js, the ONNX runtime and English OCR data. Publishing it is automated: `.github/workflows/pages.yml` builds `dist-pwa/` and pushes it to the `gh-pages` branch on every push to `main`; GitHub Pages serves that branch (Settings → Pages → Branch: `gh-pages`).
+The offline app's service worker precaches the app, fonts, pdf.js, the ONNX runtime and English OCR data. The British pronunciation dictionary is downloaded and kept once a British voice is chosen (`lib/platform/keep-dictionary.ts`). Attributions are in Settings → Voice → Credits. Publishing it is automated: `.github/workflows/pages.yml` builds `dist-pwa/` and pushes it to the `gh-pages` branch on every push to `main`; GitHub Pages serves that branch (Settings → Pages → Branch: `gh-pages`).
 
 ### The iPhone app
 
@@ -74,8 +76,8 @@ Keys are only read on the server, in the `app/api/*` routes, and are never sent 
 
 - **Library**: drag and drop or pick a PDF. Books appear on a shelf with generated clothbound covers, reading progress and time remaining. There's also a "pick up where you left off" card.
 - **Intelligent extraction**: see [How the cleaning works](#how-the-cleaning-works) below. After processing you land on a **review page**. It shows what was removed, lets you switch chapters in or out of narration, rename chapters, and edit, join or delete paragraphs. Changes autosave.
-- **Narration**: play/pause, previous or next sentence and paragraph, speed from 0.75× to 2×, volume and mute, and a voice picker that ranks voices by naturalness. Each sentence is highlighted with a marker-pen sweep, and the word being said is underlined in ink, timed from the natural narrator's own phoneme durations (Kokoro's duration predictor; estimated from word length and punctuation for older stored audio and device voices). On a phone, tap the player for a full "now playing" view with the live sentence and large controls.
-- **Pronunciation**: the narrator gets context-aware fixes before it speaks (heteronyms such as "we live" / "a live show" and "he read" / "please read", Roman numerals after "Chapter" and in regnal names, common abbreviations, and, in the iPhone app, the plurals and past tenses its dictionary lacks). Select a word and choose **Fix pronunciation** to tell it how a word should sound; your fixes apply to every book and the affected sentences are read again. Settings → Voice lists them. `npm run test:speech` checks the tricky words. The view follows along automatically, and pauses following while you scroll. A scrubber covers the whole book and marks chapter boundaries. Your position is saved continuously. Media keys and the lock screen work through the Media Session API.
+- **Narration**: play/pause, previous or next sentence and paragraph, speed from 0.75× to 2×, volume and mute, and a voice picker that ranks voices by naturalness. Each sentence is highlighted with a marker-pen sweep, and the word being said is underlined in ink, timed from the natural narrator's own phoneme durations (Kokoro's duration predictor; device voices report their own word boundaries, and cloud voices are estimated). On a phone, tap the player for a full "now playing" view with the live sentence and large controls.
+- **Pronunciation**: select a word and choose **Fix pronunciation** to tell the narrator how it should sound ("kun-tree", or exact phonemes in slashes: `/kˈʌntɹi/`), and hear it before you save. Your fixes apply to every book, and only the passages with the word are made again. Settings → Voice lists them. `npm run test:g2p`, `test:passages`, `test:plan` and `test:speech` check sounds, passages and timings. The view follows along automatically, and pauses following while you scroll. A scrubber covers the whole book and marks chapter boundaries. Your position is saved continuously. Media keys and the lock screen work through the Media Session API.
 - **Explanations**: select text and choose **Feynman**, **Julius Caesar**, **Socratic**, **Academic**, **Like I'm five**, **Storytelling** or **Concise summary**. The answer streams into a side panel. You can switch styles to regenerate it, copy it, or have it read aloud (the book pauses while it's spoken).
 - **Bookmarks**: press `B` or use the player button. Bookmarks are listed in the contents panel.
 - **OCR fallback**: if a PDF has no text layer (a scan), Narrate offers to recognise the text in-browser with Tesseract. The result goes through the same cleaning pipeline.
@@ -150,7 +152,9 @@ components/
 lib/
   pdf/       extract → lines → clean (+ inline, ocr, process)
   text/      sentence segmentation, narration index (sentence ↔ block mapping)
-  tts/       provider interface, Web Speech + remote providers, NarrationController
+  text/speech/  text → phonemes for the natural narrator
+  tts/       provider interface, Web Speech + remote providers, NarrationController,
+             passages and the book's speech plan; kokoro/ is the browser narrator, native/ the iPhone's
   explain/   styles & prompts, server LLM adapters, streaming client, offline summary
   store/     Zustand stores (library, progress & bookmarks, settings, player)
   storage/   IndexedDB persistence for full books

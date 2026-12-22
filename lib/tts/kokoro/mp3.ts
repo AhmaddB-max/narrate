@@ -9,6 +9,9 @@
  * the player knows which sentence is being heard at any moment.
  */
 
+/** LAME (lamejs) and every decoder together put 1105 samples of delay before a clip's sound at 24 kHz; measured with ffmpeg. */
+export const MP3_DELAY_SAMPLES = 1105;
+
 export interface Mp3Clip {
   /** Only the audio frames (no tags, no Xing/Info header). */
   frames: Uint8Array;

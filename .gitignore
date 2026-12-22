@@ -15,3 +15,8 @@ test-results/
 public/icons/
 samples/
 narrate-src.tar.gz
+
+# Built apps carry a personal signing profile: never commit them
+*.ipa
+Narrate-for-Xcode.zip
+.v6-update/

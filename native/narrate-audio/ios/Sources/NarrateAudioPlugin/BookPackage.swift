@@ -12,10 +12,14 @@ import Foundation
 ///   manifest.json        format, versions, book id, title, author, voice (see `Manifest`)
 ///   book.json            the book exactly as the app stores it (cleaned text, chapters…)
 ///   extras.json          optional: reading place, bookmarks, pronunciations (from the page)
-///   clips/<hash>.json    a sentence's word timings, as ClipStore stores them
-///   clips/<hash>.m4a     a sentence's audio (AAC, 24 kHz mono, made at 1×), as ClipStore stores it
+///   plan.json            how the book is spoken (BookPlan): with it the iPhone plays the book at once,
+///                        without working out its sounds again
+///   clips/<key>.json     a sentence's word timings, as ClipStore stores them
+///   clips/<key>.m4a      a sentence's audio (AAC, 24 kHz mono), as ClipStore stores it
 ///                        (.caf for the rare sentence the AAC encoder refused)
-///   clips/<hash>.skip    an empty marker: a sentence with nothing to say (played as a short silence)
+///
+/// Format 1 (before passages) had one clip per sentence, spoken on its own and named after
+/// its text. Nothing can play those any more, so such files are refused with an explanation.
 ///
 /// Plain ZIP limits apply (no ZIP64): at most 65,535 files and 4 GB. A ten-hour book is
 /// about 200 MB and 15,000 files.
@@ -23,7 +27,9 @@ enum BookPackage {
     static let fileExtension = "narratebook"
     static let format = "narratebook"
     /// Bump when the layout changes in a way an older app can't read.
-    static let formatVersion = 1
+    static let formatVersion = 2
+    /// The oldest format whose audio can still be played.
+    static let oldestVersion = 2
 
     struct Failure: LocalizedError {
         let message: String
@@ -40,16 +46,15 @@ enum BookPackage {
         let bookJSON: String
         /// Reading place, bookmarks, pronunciations (JSON text, may be empty).
         let extrasJSON: String
-        /// Sentence hashes of the book as it reads now (nil: every clip stored for the book and voice).
-        let hashes: Set<String>?
-        let sentences: Int?
-        let prepared: Int?
     }
 
     struct ExportResult {
         let url: URL
         let bytes: Int64
         let clips: Int
+        /// Sentences in the book, and how many of them can be heard (when its plan is known).
+        let sentences: Int?
+        let prepared: Int?
     }
 
     struct Imported {
@@ -94,31 +99,24 @@ enum BookPackage {
         try fm.createDirectory(at: folder, withIntermediateDirectories: true)
         let url = folder.appendingPathComponent(fileName(for: r.title))
 
-        // The clips: every stored sentence of this book and voice (only the book's current
-        // sentences when the page told us which those are).
+        // The clips: every stored sentence of this book and voice. When its whole plan is known,
+        // only the ones the book uses now.
         let dir = store.folder(book: r.bookId, voice: r.voice)
-        let names = (try? fm.contentsOfDirectory(atPath: dir.path)) ?? []
-        var audio: [String] = []
-        var timings = Set<String>()
-        var skips: [String] = []
-        for name in names where !name.hasPrefix(".") {
-            let ext = (name as NSString).pathExtension
-            let hash = (name as NSString).deletingPathExtension
-            if let wanted = r.hashes, !wanted.contains(hash) { continue }
-            if ext == "m4a" || ext == "caf" {
-                audio.append(name)
-            } else if ext == "json" {
-                timings.insert(hash)
-            } else if ext == "skip" {
-                skips.append(hash)
-            }
+        let names = store.files(book: r.bookId, voice: r.voice)
+        let plan = store.readPlan(book: r.bookId, voice: r.voice)
+        var keys = ClipFiles.playable(names)
+        if let plan, plan.isComplete { keys.formIntersection(plan.allKeys) }
+        let audio = names.filter { name in
+            let (base, ext) = ClipFiles.split(name)
+            return (ext == "m4a" || ext == "caf") && keys.contains(base)
+        }.sorted()
+        if audio.isEmpty, !ClipFiles.fromBeforePassages(names).isEmpty {
+            throw Failure("Narrate's narration has improved, so this book's audio has to be made again. Open the book, prepare it, then send it.")
         }
-        audio.sort()
-        skips.sort()
         guard !audio.isEmpty else {
             throw Failure("Nothing has been prepared for this book yet in this voice. Prepare it first, then send it.")
         }
-        let fileCount = 3 + audio.count * 2 + skips.count
+        let fileCount = 4 + audio.count * 2
         guard fileCount < Int(UInt16.max) else {
             throw Failure("This book is too long to send as one file (more than 30,000 sentences).")
         }
@@ -137,14 +135,20 @@ enum BookPackage {
             "sampleRate": Int(ClipStore.sampleRate),
             "clipFormat": "aac-m4a-48kbps",
             "clips": audio.count,
-            "timings": audio.filter { timings.contains(($0 as NSString).deletingPathExtension) }.count,
-            "skipped": skips.count,
+            "hasPlan": plan != nil,
             // Narrate makes its covers from the title; there is no cover image to send.
             "hasCover": false,
         ]
         if let a = r.author { manifest["author"] = a }
-        if let s = r.sentences { manifest["sentences"] = s }
-        if let p = r.prepared { manifest["prepared"] = p }
+        var sentences: Int?
+        var prepared: Int?
+        if let plan {
+            // (The guesses and the pace don't matter for counting.)
+            let count = BookAudio(plan: plan, headings: [], guesses: [], pace: SpeechPace(fixed: 0, perToken: 0, first: 0), stored: keys).savedCount
+            (sentences, prepared) = (plan.count, count)
+            manifest["sentences"] = plan.count
+            manifest["prepared"] = count
+        }
 
         let writer = try StoredZipWriter(url: url)
         var finished = false
@@ -152,23 +156,20 @@ enum BookPackage {
         try writer.add(name: "manifest.json", data: try JSONSerialization.data(withJSONObject: manifest, options: [.prettyPrinted, .sortedKeys]))
         try writer.add(name: "book.json", data: Data(r.bookJSON.utf8))
         if !r.extrasJSON.isEmpty { try writer.add(name: "extras.json", data: Data(r.extrasJSON.utf8)) }
+        if let data = plan?.forStoring.encoded() { try writer.add(name: ClipFiles.plan, data: data) }
         progress(0, audio.count)
         for (k, name) in audio.enumerated() {
-            let hash = (name as NSString).deletingPathExtension
-            if timings.contains(hash) {
-                // Timings first, as ClipStore writes them (once audio exists, the page may ask for them).
-                try writer.add(name: "clips/\(hash).json", data: try Data(contentsOf: dir.appendingPathComponent(hash + ".json")))
-            }
+            // Timings first, as ClipStore writes them (once the audio is there, the clip is complete).
+            let timing = ClipFiles.split(name).base + ".json"
+            try writer.add(name: "clips/\(timing)", data: try Data(contentsOf: dir.appendingPathComponent(timing)))
             try writer.add(name: "clips/\(name)", data: try Data(contentsOf: dir.appendingPathComponent(name)))
             if k % 25 == 0 || k == audio.count - 1 { progress(k + 1, audio.count) }
         }
-        // Sentences with nothing to say: empty markers, so the iPhone doesn't try them again.
-        for hash in skips { try writer.add(name: "clips/\(hash).skip", data: Data()) }
         try writer.finish()
         finished = true
         let bytes = (try? fm.attributesOfItem(atPath: url.path)[.size] as? NSNumber)?.int64Value ?? 0
-        NativeLog.shared.log("export", nil, ["clips": audio.count, "bytes": bytes, "filtered": r.hashes != nil])
-        return ExportResult(url: url, bytes: bytes, clips: audio.count)
+        NativeLog.shared.log("export", nil, ["clips": audio.count, "bytes": bytes, "sentences": sentences ?? -1, "prepared": prepared ?? -1])
+        return ExportResult(url: url, bytes: bytes, clips: audio.count, sentences: sentences, prepared: prepared)
     }
 
     // MARK: - Import
@@ -196,10 +197,14 @@ enum BookPackage {
         guard version <= formatVersion else {
             throw Failure("This book was made by a newer version of Narrate. Update Narrate on this iPhone (run it from Xcode again), then import it.")
         }
+        guard version >= oldestVersion else {
+            throw Failure(
+                "This book was prepared before Narrate's narration improved, and its audio can't be used any more. Open the book in Narrate on your Mac, prepare it again, then send it.")
+        }
         guard let bookId = manifest["bookId"] as? String, isSafeId(bookId) else {
             throw Failure("This Narrate book is missing its details and can't be imported.")
         }
-        guard let voice = manifest["voice"] as? String, VoiceModel.voices.contains(voice) else {
+        guard let voice = manifest["voice"] as? String, VoiceModel.isKnown(voice) else {
             throw Failure("This book was prepared with a voice this version of Narrate doesn't have. Update Narrate on this iPhone, then import it.")
         }
         let title = manifest["title"] as? String ?? "Book"
@@ -221,6 +226,10 @@ enum BookPackage {
             throw Failure("There isn't enough free space on this iPhone for this book (it needs about \(mb)). Free some space, then import it again.")
         }
 
+        // The plan: how this voice speaks the book. Without it (or if it's damaged) the page works it out again.
+        var planData: Data?
+        if let e = reader.entry(ClipFiles.plan), let d = try? reader.read(e), BookPlan.decode(d) != nil { planData = d }
+
         // Clips go straight into the clip store, keyed exactly as on the Mac. Timings before audio.
         let dir = store.folder(book: bookId, voice: voice)
         try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
@@ -238,6 +247,7 @@ enum BookPackage {
             if name.hasSuffix(".m4a") || name.hasSuffix(".caf") { clips += 1 }
             if k % 50 == 0 || k == ordered.count - 1 { progress(k + 1, ordered.count) }
         }
+        if let planData { store.writePlan(planData, book: bookId, voice: voice) }
         guard clips > 0 else { throw Failure("This Narrate book has no narration in it. Prepare it on the Mac first, then send it again.") }
         let bytes = (try? FileManager.default.attributesOfItem(atPath: url.path)[.size] as? NSNumber)?.int64Value ?? 0
         let manifestJSON = String(data: manifestData, encoding: .utf8) ?? "{}"
@@ -253,13 +263,11 @@ enum BookPackage {
         return s.unicodeScalars.allSatisfy { CharacterSet.alphanumerics.contains($0) || $0 == "-" } && s.allSatisfy { $0.isASCII }
     }
 
-    /// Clip files are named `<hash>.<ext>` with hash = hex + "-" + hex (TextTools.hash);
-    /// anything else in the package is ignored (never written outside the book's clip folder).
+    /// Clip files are named `<passage>.<n>.<ext>`; anything else in the package is ignored
+    /// (never written outside the book's clip folder).
     static func isSafeClipName(_ name: String) -> Bool {
-        let ext = (name as NSString).pathExtension
-        let base = (name as NSString).deletingPathExtension
-        guard ["m4a", "caf", "json", "skip"].contains(ext), !base.isEmpty, base.count <= 40 else { return false }
-        return base.allSatisfy { $0.isASCII && ($0.isHexDigit || $0 == "-") }
+        let (base, ext) = ClipFiles.split(name)
+        return ["m4a", "caf", "json"].contains(ext) && ClipFiles.isKey(base)
     }
 
     static func freeSpace(at url: URL) -> Int64? {

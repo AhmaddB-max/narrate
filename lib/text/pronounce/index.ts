@@ -1,5 +1,8 @@
 /**
- * What the narrator actually reads for each sentence.
+ * Text for voices that take text: device and cloud voices, which misread some
+ * words, get a copy with those words respelled. (The natural narrator no longer
+ * uses this: it speaks phonemes made by lib/text/speech.) Also home of `wordKey`,
+ * which your saved pronunciations are filed under.
  *
  * The page shows the book's text; the voice gets a "spoken" copy with fixes
  * applied word by word, so highlighting can still map every spoken word back
@@ -11,8 +14,10 @@
  *      "etc.", "vs.", "Fig.", "No. 5", "pp."), stray PDF characters (soft
  *      hyphens, ligatures, small capitals).
  *   3. Heteronyms by context (./heteronyms.ts).
- * The iPhone voice gets exact phonemes for heteronyms through a custom
- * dictionary (see nativeLexicon); the browser voice gets respellings.
+ *
+ * The "native" engine, `nativeLexicon` and ./inflections.ts are how the iPhone
+ * voice was corrected before lib/text/speech. The app no longer calls them (they
+ * aren't in its bundle); scripts/voice-exam still scores that path for comparison.
  */
 import { chooseReading, HETERONYMS, WEB_RESPELLINGS, type Context } from "./heteronyms";
 import type { SpeechWord } from "@/lib/tts/timing";

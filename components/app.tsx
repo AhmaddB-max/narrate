@@ -5,9 +5,12 @@ import { EditView } from "@/components/edit/edit-view";
 import { LibraryView } from "@/components/library/library-view";
 import { ReaderView } from "@/components/reader/reader-view";
 import { loadAppConfig } from "@/hooks/use-app-config";
+import { refreshDictionaries } from "@/lib/platform/keep-dictionary";
 import { isNativeApp } from "@/lib/platform/native";
 import { useRoute } from "@/lib/router";
 import { useSettingsStore } from "@/lib/store/settings-store";
+import { accentOf } from "@/lib/text/speech";
+import { DEFAULT_KOKORO_VOICE } from "@/lib/tts/kokoro/voices";
 import { PROVIDERS } from "@/lib/tts/registry";
 import { startCloudSync } from "@/lib/sync/cloud";
 import { nativeNarration } from "@/lib/tts/native/driver";
@@ -35,6 +38,12 @@ export function App() {
       if (!ok) s.set({ provider: config.env === "claude" ? "web-speech" : "kokoro" });
     });
   }, []);
+
+  // A British voice needs its own dictionary; keep it on the device as soon as one is chosen.
+  const accent = useSettingsStore((s) => accentOf(s.voices.kokoro ?? DEFAULT_KOKORO_VOICE));
+  useEffect(() => {
+    void refreshDictionaries(accent);
+  }, [accent]);
 
   const viewKey = route.name === "library" ? "library" : `${route.name}-${route.id}`;
   useEffect(() => {

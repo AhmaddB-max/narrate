@@ -44,6 +44,7 @@ export function BookCover({
       style={{ backgroundColor: cloth.bg, color: cloth.foil }}
       aria-hidden="true"
     >
+      {size === "xs" && <TinyCover title={title} foil={cloth.foil} />}
       {size !== "xs" && (
         <div
           className={cn(
@@ -70,5 +71,30 @@ export function BookCover({
         </div>
       )}
     </div>
+  );
+}
+
+/**
+ * At thumbnail size the title can't be read, and cloth alone is just a coloured
+ * block. What still says "book" is the frame, the title's shape in foil and the
+ * spine, so those are drawn: the title's words as short bars, one line each.
+ */
+function TinyCover({ title, foil }: { title: string; foil: string }) {
+  const words = title.split(/\s+/).filter(Boolean);
+  const lines: number[] = [];
+  for (const w of words) {
+    const last = lines[lines.length - 1];
+    if (last !== undefined && last + 1 + w.length <= 12) lines[lines.length - 1] = last + 1 + w.length;
+    else if (lines.length < 3) lines.push(Math.min(12, w.length));
+  }
+  return (
+    <>
+      <span className="pointer-events-none absolute inset-[9%] left-[17%] rounded-[1px] border" style={{ borderColor: `${foil}99` }} />
+      <span className="relative ml-[8%] flex flex-1 flex-col items-center justify-center gap-[2.5px] pb-[18%]">
+        {lines.map((n, i) => (
+          <span key={i} className="h-[2px] rounded-full" style={{ backgroundColor: foil, width: `${Math.max(18, n * 4)}%` }} />
+        ))}
+      </span>
+    </>
   );
 }

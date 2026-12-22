@@ -22,8 +22,13 @@
 // and pronunciations, then shared); on an "iPhone" "Import book" (and a file
 // arriving by AirDrop) adds the book, marked ready offline, its sentences keyed
 // exactly as on the Mac; a file the app can't use is refused with its message.
+// Passages: the page works out how the book is spoken and sends it section by section, the
+// listener's part first; the stand-in makes a short starter after a jump and then whole
+// passages, plays what it has while the page is asleep, asks for what's missing when it wakes,
+// and remakes only what a pronunciation fix changes.
 //
-// What it can't check: anything in Swift. That needs Xcode and an iPhone.
+// What it can't check: anything in Swift. scripts/test-native-logic.mjs checks the app's Swift
+// copy of the passage logic; the rest needs Xcode and an iPhone.
 //
 // Uses the globally installed `playwright` and `pdf-lib` packages.
 import { execSync } from "node:child_process";
@@ -35,6 +40,10 @@ import path from "node:path";
 const require = createRequire(execSync("npm root -g").toString().trim() + "/");
 const { chromium } = require("playwright");
 const { PDFDocument, StandardFonts } = require("pdf-lib");
+
+// Kokoro's numbers for sounds, so the stand-in's word timings are like the real ones.
+const { encodePhonemes } = await import("../lib/tts/timing.ts");
+const SOUNDS = Object.fromEntries([...";:,.!?—…\"()“” ʣʤʥʦʧʨᵝꭧAIOQSTWYᵊabcdefhijklmnopqrstuvwxyzɑɐɒæβɔɕçɖðəɚɛɜɟɡɥɨɪʝɯɰŋɳɲɴøɸθœɹɾɻʁɽʂʃʈʊʋʌɣɤχʎʒʔˈˌːʰʲᵻ"].map((c) => [c, encodePhonemes(c)[0]]).filter(([, id]) => id !== undefined));
 
 const DIST = path.resolve("dist-ios");
 const OUT = path.resolve("test-results");
@@ -86,13 +95,15 @@ async function makePdf() {
     w[0] = w[0][0].toUpperCase() + w[0].slice(1);
     return w.join(" ") + ".";
   };
-  for (let c = 1; c <= 2; c++) {
+  // Three chapters with titles of their own (the reader shows one at a time).
+  for (let c = 1; c <= 3; c++) {
     const page = doc.addPage([612, 792]);
     let y = 730;
-    page.drawText(`Chapter ${c}`, { x: 72, y, size: 22, font: bold });
+    page.drawText(`Chapter ${["One", "Two", "Three"][c - 1]}`, { x: 72, y, size: 22, font: bold });
     y -= 40;
     for (let p = 0; p < 8; p++) {
-      const para = Array.from({ length: 3 }, sentence).join(" ");
+      // One word that occurs once in the book, for the pronunciation fix.
+      const para = (c === 1 && p === 5 ? "Nobody at the vicarage slept that night. " : "") + Array.from({ length: 3 }, sentence).join(" ");
       let cur = "";
       for (const w of para.split(" ")) {
         const next = cur ? `${cur} ${w}` : w;
@@ -116,6 +127,7 @@ const MOCK = `
 (() => {
   // Make @capacitor/core see an iOS native shell.
   window.webkit = { messageHandlers: { bridge: { postMessage() {} } } };
+  const SOUNDS = ${JSON.stringify(SOUNDS)};
   const KEY = "__nativeMock";
   const saved = JSON.parse(sessionStorage.getItem(KEY) || "{}");
   const M = (window.__native = {
@@ -130,7 +142,19 @@ const MOCK = `
     model: saved.model || { status: "idle", progress: 0, routing: "automatic" },
     places: saved.places || {},
     autosavePaused: saved.autosavePaused || {},
-    done: 0,
+    // How the book is spoken, as far as the page has sent it, and what is stored: "<book>|<voice>" → …
+    plan: null,
+    sections: [],
+    refs: [],
+    plans: saved.plans || {},
+    stored: Object.fromEntries(Object.entries(saved.stored || {}).map(([k, v]) => [k, new Set(v)])),
+    memory: new Set(),
+    /** Everything the voice was asked for: { kind: "starter" | "regular", key, at, n } */
+    made: [],
+    /** The page is suspended: its calls wait, and it hears nothing. */
+    asleep: false,
+    holdAfter: Infinity,
+    held: [],
     silent: false,
     failModel: false,
     timer: null,
@@ -152,27 +176,88 @@ const MOCK = `
     imported: {},
   });
   const persist = () =>
-    sessionStorage.setItem(KEY, JSON.stringify({ places: M.places, autosavePaused: M.autosavePaused, continuePlaying: M.continuePlaying, model: M.model.status === "ready" ? M.model : undefined }));
+    sessionStorage.setItem(KEY, JSON.stringify({ places: M.places, autosavePaused: M.autosavePaused, continuePlaying: M.continuePlaying, plans: M.plans, stored: Object.fromEntries(Object.entries(M.stored).map(([k, v]) => [k, [...v]])), model: M.model.status === "ready" ? M.model : undefined }));
   const emit = (name, data) => { if (!M.silent || name !== "progress") for (const cb of M.listeners[name] || []) cb(data); };
   const snap = () => ({ bookId: M.book ? M.book.bookId : null, state: M.state, index: M.index, voice: M.voice, model: { ...M.model } });
   const setState = (s, extra = {}) => { M.state = s; if (!M.silent) emit("state", { bookId: M.book ? M.book.bookId : null, state: s, index: M.index, ...extra }); };
+  // ── Passages ──
+  const shelf = () => (M.stored[M.book.bookId + "|" + M.voice] ||= new Set());
+  const known = (i) => !!M.refs[i];
+  const ready = (i) => known(i) && M.refs[i].every((x) => shelf().has(x.key) || M.memory.has(x.key));
+  const stored = (i) => known(i) && M.refs[i].every((x) => shelf().has(x.key));
+  const missing = () => {
+    const here = Math.max(0, M.plan.sectionStarts.findLastIndex((x) => x <= M.index));
+    return M.plan.sectionStarts.map((_, k) => (k + here) % M.plan.sectionStarts.length).filter((k) => !M.sections[k]);
+  };
+  const addSection = (json) => {
+    const x = JSON.parse(json);
+    const k = M.plan.sectionStarts.indexOf(x.from);
+    if (k < 0 || x.pauses.length !== x.to - x.from) throw new Error("a section that doesn't fit");
+    if (M.sections[k]) {
+      if (JSON.stringify(M.sections[k].passages) === JSON.stringify(x.passages)) return;
+      M.outdated = (M.outdated || 0) + 1;
+      M.sections = []; M.refs = [];
+    }
+    M.sections[k] = x;
+    for (let i = x.from; i < x.to; i++) M.refs[i] = [];
+    for (const p of x.passages) p.sentences.forEach((s, n) => M.refs[s[0]].push({ key: p.key + "." + n, p, n }));
+    M.plans[M.book.bookId + "|" + M.voice] = { key: M.plan.key, sections: M.sections };
+  };
+  /** The plan is complete: clips it doesn't use go. */
+  const tidy = () => {
+    if (missing().length) return;
+    const used = new Set(M.refs.flat().map((x) => x.key));
+    for (const k of [...shelf()]) if (!used.has(k)) shelf().delete(k);
+  };
+  const openPlan = (plan) => {
+    M.plan = plan; M.voice = plan.voice; M.sections = []; M.refs = []; M.memory.clear();
+    const old = M.plans[M.book.bookId + "|" + M.voice];
+    if (old && old.key === plan.key) for (const x of old.sections) if (x) addSection(JSON.stringify(x));
+    for (const x of plan.sections || []) addSection(x);
+  };
+  const regular = (p) => { p.sentences.forEach((_, n) => { shelf().add(p.key + "." + n); M.memory.delete(p.key + "." + n); }); M.made.push({ kind: "regular", key: p.key, at: p.sentences[0][0], n: p.sentences.length }); };
+  /** Make what sentence i needs. quick: nothing can be heard yet. */
+  const make = (i, quick) => {
+    const x = M.refs[i].find((x) => !shelf().has(x.key) && !M.memory.has(x.key));
+    if (!x) return;
+    if (x.n === 0 && (!quick || x.p.seconds <= M.plan.pace.first * 1.5)) return regular(x.p);
+    const tokens = (s) => s[4] - s[3];
+    let to = x.p.sentences.length;
+    if (quick) {
+      to = x.n + 1;
+      let t = tokens(x.p.sentences[x.n]);
+      while (to < x.p.sentences.length && M.plan.pace.fixed + M.plan.pace.perToken * (t + 1 + tokens(x.p.sentences[to])) <= M.plan.pace.first) t += 1 + tokens(x.p.sentences[to++]);
+    }
+    for (let n = x.n; n < to; n++) M.memory.add(x.p.key + "." + n);
+    M.made.push({ kind: "starter", key: x.p.key, at: x.p.sentences[x.n][0], n: to - x.n });
+  };
+  const nextToSave = () => {
+    const n = M.book.texts.length;
+    for (let k = 0; k < n; k++) { const i = (M.index + k) % n; if (known(i) && !stored(i)) return M.refs[i].find((x) => !shelf().has(x.key)).p; }
+    return null;
+  };
+  Object.defineProperty(M, "done", { get() { return M.book ? M.book.texts.reduce((t, _, i) => t + (stored(i) ? 1 : 0), 0) : 0; } });
+  const ask = () => { if (M.book && !M.silent && missing().length) emit("needSections", { bookId: M.book.bookId, planKey: M.plan.key, missing: missing() }); };
+  const planReply = () => ({ ...snap(), planKey: M.plan.key, missing: missing() });
+
   const offline = () => {
     const b = M.book; if (!b) return null;
-    const total = new Set(b.texts).size;
+    const total = b.texts.length;
     const paused = !!M.autosavePaused[b.bookId];
     const forced = !!M.forced[b.bookId];
     const preparing = !!M.preparing[b.bookId] && M.done < total;
     const held = paused || M.done >= total || preparing ? null : !forced && M.policy === "never" ? "setting" : !forced && M.policy === "charging" && !M.charging ? "charger" : null;
-    return { bookId: b.bookId, done: Math.min(M.done, total), total, running: !paused && !held && M.done < total && M.model.status === "ready", paused, voice: M.voice, ...(held ? { held } : {}), ...(preparing ? { preparing: true, etaSeconds: (total - M.done) * 30 } : {}) };
+    return { bookId: b.bookId, done: M.done, total, running: !paused && !held && M.done < total && M.model.status === "ready", paused, voice: M.voice, ...(held ? { held } : {}), ...(preparing ? { preparing: true, etaSeconds: (total - M.done) * 30 } : {}) };
   };
-  // "Prepare whole book now": one sentence every 150 ms, playing or not, until the book is done.
+  // "Prepare whole book now": one passage every 150 ms, playing or not, until the book is done.
   const prepRun = () => {
     clearInterval(M.prepTimer);
     M.prepTimer = setInterval(() => {
       const o = offline();
       if (!o || !M.preparing[o.bookId] || M.autosavePaused[o.bookId]) { clearInterval(M.prepTimer); return; }
       if (M.model.status !== "ready") return;
-      M.done = Math.min(o.total, M.done + 1);
+      const p = nextToSave();
+      if (p) regular(p);
       if (M.done >= o.total) { delete M.preparing[o.bookId]; clearInterval(M.prepTimer); }
       emit("offline", offline());
     }, 150);
@@ -180,6 +265,9 @@ const MOCK = `
   // A .narratebook unpacked natively (picker or AirDrop): waits in "pending" until the page takes it.
   const unpack = (pkg) => {
     M.imported[pkg.bookId] = true;
+    // Its clips and its plan go where the app keeps them.
+    M.stored[pkg.bookId + "|" + pkg.voice] = new Set(pkg.keys);
+    M.plans[pkg.bookId + "|" + pkg.voice] = { ...pkg.plan, sections: pkg.plan.sections };
     M.pending.push({ bookId: pkg.bookId, title: pkg.title, voice: pkg.voice, clips: pkg.clips, bytes: pkg.bytes, manifest: pkg.manifest, book: pkg.book, extras: pkg.extras });
     return { bookId: pkg.bookId, title: pkg.title, voice: pkg.voice, clips: pkg.clips, bytes: pkg.bytes };
   };
@@ -202,32 +290,38 @@ const MOCK = `
       M.model = { ...M.model, status: "warming", progress: 1 }; emit("model", { ...M.model });
       setTimeout(() => {
         M.model = { ...M.model, status: "ready", speed: 12.5 }; emit("model", { ...M.model }); persist();
-        if (M.state === "loading") startClock();
+        if (M.state === "loading") play();
       }, 150);
     }, 120);
   };
   const dur = (i) => Math.max(0.3, M.book.texts[i].length * 0.012);
   const savePlace = () => { if (M.book) { M.places[M.book.bookId] = { i: M.index, t: Date.now() }; persist(); } };
   const stopClock = () => { clearInterval(M.timer); M.timer = null; };
+  const wait = () => { stopClock(); if (M.state !== "loading") setState("loading"); ask(); };
   const startClock = () => {
     stopClock();
+    if (!known(M.index)) { wait(); return; }
+    if (!ready(M.index)) make(M.index, true);
     setState("playing");
     const tick = 0.1;
     M.timer = setInterval(() => {
       M.pos += tick * M.rate;
       const d = dur(M.index);
-      const pause = (M.book.pausesMs[M.index] || 0) / 1000;
+      const section = M.sections.find((x) => x && x.from <= M.index && M.index < x.to);
+      const pause = (section.pauses[M.index - section.from] || 0) / 4000;
       if (M.pos >= d + pause) {
         M.pos = 0;
         if (M.index >= M.book.texts.length - 1) { stopClock(); setState("ended"); savePlace(); return; }
         M.index++;
         savePlace();
+        if (!known(M.index)) { wait(); return; }
         emit("progress", { bookId: M.book.bookId, index: M.index, position: 0, duration: dur(M.index) });
       } else {
         emit("progress", { bookId: M.book.bookId, index: M.index, position: Math.min(M.pos, d), duration: d });
       }
-      // Auto-save a few sentences per tick while the model is ready.
-      { const o = offline(); if (o && o.running) { M.done += 2; emit("offline", offline()); } }
+      // Read ahead a little; save another passage now and then while that's allowed.
+      for (let i = M.index; i < Math.min(M.index + 8, M.book.texts.length) && known(i); i++) if (!ready(i)) { make(i, false); break; }
+      { const o = offline(); const p = o && o.running && nextToSave(); if (p) { regular(p); emit("offline", offline()); } }
       M.continuePlaying = { bookId: M.book.bookId }; persist();
     }, tick * 1000);
   };
@@ -242,18 +336,43 @@ const MOCK = `
   const pause = () => { stopClock(); M.continuePlaying = null; persist(); savePlace(); setState("paused"); return snap(); };
   const H = {
     loadBook(o) {
-      if (M.book && M.book.bookId === o.bookId && M.book.texts.join("|") === o.texts.join("|")) return snap();
+      if (o.texts.length !== o.blockEnds.length || !o.plan || o.plan.sectionStarts[0] !== 0) throw new Error("loadBook is incomplete");
+      const same = M.book && M.book.bookId === o.bookId && M.book.texts.join("|") === o.texts.join("|");
+      if (same && M.plan.key === o.plan.key) return planReply();
       stopClock();
-      M.book = o; M.voice = o.voice; M.rate = o.rate; M.pos = 0; M.done = 0;
-      // An imported book: every sentence is stored already (the clips are keyed by these texts).
-      if (M.imported[o.bookId]) M.done = new Set(o.texts).size;
-      if (M.preparing[o.bookId]) setTimeout(prepRun, 0);
+      M.book = o; M.rate = o.rate; M.pos = 0;
       const p = M.places[o.bookId];
       M.index = p && p.t > o.startUpdatedAt ? p.i : o.startIndex;
+      openPlan(o.plan);
+      if (M.preparing[o.bookId]) setTimeout(prepRun, 0);
       M.state = "idle";
       if (M.continuePlaying && M.continuePlaying.bookId === o.bookId && M.model.status === "ready") startClock();
       setTimeout(() => { const off = offline(); if (off) emit("offline", off); }, 0);
-      return snap();
+      if (M.oldAudio) { const n = M.oldAudio; M.oldAudio = 0; setTimeout(() => emit("improved", { bookId: o.bookId, sentences: n }), 0); }
+      return planReply();
+    },
+    setPlan(o) {
+      if (!M.book || M.book.bookId !== o.bookId) throw new Error("setPlan for a book that isn't open");
+      const playing = M.state === "playing" || M.state === "loading";
+      openPlan(o.plan);
+      tidy();
+      M.pos = 0;
+      if (playing) startClock();
+      emit("offline", offline());
+      return planReply();
+    },
+    sendSections(o) {
+      const receive = () => {
+        if (!M.book || M.book.bookId !== o.bookId || M.plan.key !== o.planKey) return { missing: [] };
+        for (const x of o.sections) addSection(x);
+        tidy();
+        persist();
+        if (M.state === "loading" && M.model.status === "ready") startClock();
+        emit("offline", offline());
+        return { missing: missing() };
+      };
+      if (M.asleep || M.sections.filter(Boolean).length >= M.holdAfter) return new Promise((r) => M.held.push(() => r(receive())));
+      return receive();
     },
     unloadBook() { stopClock(); M.continuePlaying = null; persist(); savePlace(); M.book = null; M.state = "idle"; return {}; },
     play: (o) => play(o.index),
@@ -261,7 +380,6 @@ const MOCK = `
     seek(o) { M.index = o.index; M.pos = 0; savePlace(); emit("progress", { bookId: M.book.bookId, index: M.index, position: 0, duration: 0 }); if (o.play) return play(); stopClock(); setState("paused"); return snap(); },
     setRate(o) { M.rate = o.rate; return {}; },
     setVolume() { return {}; },
-    setVoice(o) { M.voice = o.voice; M.done = 0; return {}; },
     setRouting(o) { M.model = { ...M.model, routing: o.mode === "cpu" ? "processor" : "automatic" }; return {}; },
     prepareModel() { loadModel(); return { ...M.model }; },
     modelStatus() { return { ...M.model }; },
@@ -269,30 +387,26 @@ const MOCK = `
     stopSaving(o) { M.autosavePaused[o.bookId] = true; persist(); const off = offline(); if (off) emit("offline", off); return off || { bookId: o.bookId, done: 0, total: 0, running: false, paused: true, voice: M.voice }; },
     offlineProgress(o) { return offline() || { bookId: o.bookId, done: 0, total: 0, running: false, paused: !!M.autosavePaused[o.bookId], voice: M.voice }; },
     deleteBook() { return {}; },
-    speak(o) { M.spoken.push(o.text); return new Promise((r) => setTimeout(() => r({ completed: true }), 150)); },
+    speak(o) { M.spoken.push(JSON.parse(o.section).passages.map((p) => p.phonemes).join(" ")); return new Promise((r) => setTimeout(() => r({ completed: true }), 150)); },
     stopSpeaking() { return {}; },
     getState() { return snap(); },
-    setLexicon(o) { M.lexicon = o.entries; return {}; },
     setPowerPolicy(o) { M.policy = o.backgroundSave; const off = offline(); if (off) emit("offline", off); return {}; },
-    // Kokoro-style durations for the sentence (one token per letter, spaces between words), like the native side stores.
+    // Kokoro-style durations: a few frames for every sound of the sentence, like the native side stores.
     wordTimings(o) {
-      if (!M.book || M.book.bookId !== o.bookId || !M.book.texts[o.index]) return { timing: null };
-      const text = M.book.texts[o.index];
-      const ids = [0];
-      for (const ch of text) ids.push(/\\s/.test(ch) ? 16 : /[,.;:!?]/.test(ch) ? 3 : 43 + (ch.toLowerCase().charCodeAt(0) % 26));
-      ids.push(0);
+      if (!M.book || M.book.bookId !== o.bookId || !M.refs[o.index] || !M.refs[o.index].length || !ready(o.index)) return { timing: null };
+      const ids = M.refs[o.index].flatMap(({ p, n }) => [...p.phonemes].map((c) => SOUNDS[c]).filter((x) => x !== undefined).slice(p.sentences[n][3], p.sentences[n][4]));
       const d = dur(o.index);
-      const per = Math.max(1, Math.round((d * 40) / ids.length));
-      return { timing: { v: 1, sr: 24000, parts: [{ at: 0, spf: (d * 24000) / (per * ids.length), ids, dur: ids.map(() => per) }] } };
+      const per = 2;
+      return { timing: { v: 1, sr: 24000, parts: [{ at: 0, spf: (d * 24000) / (per * ids.length), ids, dur: ids.map(() => per) }] }, seconds: d };
     },
-    platformInfo() { return { onMac: M.onMac, appVersion: "1.0 (1)", packageFormat: 1 }; },
+    platformInfo() { return { onMac: M.onMac, appVersion: "1.0 (1)", packageFormat: 2 }; },
     prepareBook(o) { M.preparing[o.bookId] = true; delete M.autosavePaused[o.bookId]; persist(); if (M.book && M.book.bookId === o.bookId) prepRun(); const off = offline(); if (off) emit("offline", off); return off || { bookId: o.bookId, done: 0, total: 0, running: false, paused: false, voice: M.voice, preparing: true }; },
     stopPreparing(o) { delete M.preparing[o.bookId]; M.autosavePaused[o.bookId] = true; clearInterval(M.prepTimer); persist(); const off = offline(); if (off) emit("offline", off); return off || { bookId: o.bookId, done: 0, total: 0, running: false, paused: true, voice: M.voice }; },
     exportBook(o) {
       if (!o.bookId || !o.book) throw new Error("exportBook needs bookId and book");
-      const total = M.book && M.book.bookId === o.bookId ? new Set(M.book.texts).size : undefined;
+      const total = M.book && M.book.bookId === o.bookId ? M.book.texts.length : undefined;
       if (!M.done) throw new Error("Nothing has been prepared for this book yet in this voice. Prepare it first, then send it.");
-      M.exports.push(o);
+      M.exports.push({ ...o, keys: [...shelf()], plan: { key: M.plan.key, sections: M.sections } });
       const name = o.title.replace(/[\\/:?%*|"<>]/g, " ").trim() + ".narratebook";
       return new Promise((r) => {
         let k = 0;
@@ -323,6 +437,17 @@ const MOCK = `
   // Lock-screen style commands that start on the native side.
   M.remotePause = () => pause();
   M.remotePlay = () => play();
+  const jump = (i) => { const playing = M.state === "playing"; H.seek({ index: i, play: playing }); };
+  M.remoteNext = () => { let i = M.index; while (i < M.book.texts.length - 1 && !M.book.blockEnds[i]) i++; jump(Math.min(i + 1, M.book.texts.length - 1)); };
+  // The app goes to the background: iOS suspends the page. And comes back: the page's calls get through, and it is brought up to date.
+  M.sleep = () => { M.asleep = true; M.silent = true; };
+  M.wake = () => {
+    M.asleep = false; M.silent = false; M.holdAfter = Infinity;
+    setState(M.state);
+    if (M.book) emit("progress", { bookId: M.book.bookId, index: M.index, position: M.pos, duration: 0 });
+    ask();
+    for (const f of M.held.splice(0)) f();
+  };
   // A book file arriving by AirDrop / "Open in Narrate" (natively: Capacitor's open-URL notification).
   M.airdrop = (pkg) => { const summary = unpack(pkg); emit("imported", summary); };
   // The charger is plugged in or out (natively this comes from UIDevice battery notifications).
@@ -398,7 +523,7 @@ async function macToIPhone() {
   check("Mac: Pause stops preparing and offers to continue", (await mev(() => window.__native.done)) === doneAtPause, { doneAtPause });
   await panel.getByRole("button", { name: "Continue preparing" }).click();
   await panel.getByText("Ready to send to your iPhone").waitFor({ timeout: 20000 });
-  check("Mac: preparing finishes the whole book", true, await mev(() => ({ done: window.__native.done, total: new Set(window.__native.book.texts).size })));
+  check("Mac: preparing finishes the whole book", true, await mev(() => ({ done: window.__native.done, total: window.__native.book.texts.length })));
   // Layout: the Mac window (iPhone size), and wider in case it is ever made resizable.
   await mac.screenshot({ path: path.join(OUT, "mac-prepared-393.png") });
   for (const width of [1000, 1400]) {
@@ -426,7 +551,7 @@ async function macToIPhone() {
   const extras = JSON.parse(exported.extras);
   check(
     "Mac: “Send to iPhone” writes the book file with the stored book, its place and pronunciations, then opens the share sheet",
-    exported.bookId === macBookId && JSON.stringify(book) === JSON.stringify(storedBook) && extras.pronunciations?.some((e) => e.word === "harbor") && typeof extras.pronunciationVersion === "string" && extras.progress?.position?.segment === 10 && shared.mode === "share" && shared.anchor?.width > 0,
+    exported.bookId === macBookId && JSON.stringify(book) === JSON.stringify(storedBook) && extras.pronunciations?.some((e) => e.word === "harbor") && typeof extras.narrationVersion === "string" && extras.progress?.position?.segment === 10 && shared.mode === "share" && shared.anchor?.width > 0,
     { voice: exported.voice, title: exported.title, extras: Object.keys(extras), share: { mode: shared.mode, anchor: Boolean(shared.anchor) } },
   );
   await panel.getByText(/\.narratebook · 1 MB/).waitFor({ timeout: 3000 });
@@ -434,10 +559,11 @@ async function macToIPhone() {
   await waitFor(async () => (await mev(() => window.__native.shared.length)) > 1, 3000, "save panel");
   check("Mac: the file and its size are shown; “Save to a folder…” reuses it in the save panel", (await mev(() => window.__native.exports.length)) === 1 && (await mev(() => window.__native.shared[1].mode)) === "save");
   const macTexts = (await mcalls("loadBook"))[0].options.texts;
+  const macKeys = await mev(() => window.__native.refs.map((x) => x.map((y) => y.key)));
   await macCtx.close();
 
   // The iPhone: a fresh app with an empty library. The "file" is what the Mac wrote.
-  const pkg = { name: exported.title + ".narratebook", bookId: macBookId, title: exported.title, voice: exported.voice, clips: new Set(macTexts).size, bytes: 1234567, manifest: JSON.stringify({ format: "narratebook", formatVersion: 1 }), book: exported.book, extras: exported.extras };
+  const pkg = { name: exported.title + ".narratebook", bookId: macBookId, title: exported.title, voice: exported.voice, clips: exported.keys.length, bytes: 1234567, keys: exported.keys, plan: exported.plan, manifest: JSON.stringify({ format: "narratebook", formatVersion: 2 }), book: exported.book, extras: exported.extras };
   const { ctx: phoneCtx, p: phone } = await newAppPage([[(p) => { window.__mockPackage = p; }, pkg]]);
   const pev = (fn, arg) => phone.evaluate(fn, arg);
   const pcalls = (m) => pev((m) => window.__native.calls.filter((c) => c.method === m), m);
@@ -459,13 +585,26 @@ async function macToIPhone() {
   await phone.waitForSelector("[data-seg]");
   await waitFor(async () => (await pcalls("loadBook")).length > 0, 5000, "iPhone loadBook");
   const phoneTexts = (await pcalls("loadBook"))[0].options.texts;
-  check("iPhone: the imported book reads exactly the Mac's sentences (so every stored clip is found)", JSON.stringify(phoneTexts) === JSON.stringify(macTexts), { sentences: phoneTexts.length });
+  await waitFor(async () => (await pcalls("sendSections")).length > 0, 5000, "the plan being checked");
+  await sleep(500);
+  const phoneKeys = await pev(() => window.__native.refs.map((x) => x.map((y) => y.key)));
+  const sentParts = (await pcalls("sendSections")).length;
+  check(
+    "iPhone: the imported book sounds exactly as on the Mac: every clip is found, and the plan needn't be made again",
+    JSON.stringify(phoneTexts) === JSON.stringify(macTexts) && JSON.stringify(phoneKeys) === JSON.stringify(macKeys) && sentParts === 1 && (await pev(() => window.__native.made.length)) === 0,
+    { sentences: phoneTexts.length, clips: phoneKeys.flat().length, sectionsSent: `${sentParts} of ${exported.plan.sections.length} (to check)`, made: await pev(() => window.__native.made.length) },
+  );
   check("iPhone: it opens at the place it had on the Mac", (await pcalls("loadBook"))[0].options.startIndex === 10, (await pcalls("loadBook"))[0].options.startIndex);
   await phone.click('button[aria-label="Offline narration"]');
   await phone.locator("[data-radix-popper-content-wrapper]").getByText("Ready to listen offline").waitFor({ timeout: 5000 });
   await phone.screenshot({ path: path.join(OUT, "iphone-imported-reader.png") });
   check("iPhone: the offline popover says “Ready to listen offline” (nothing to generate)", true);
   await phone.keyboard.press("Escape");
+  await phone.click('button[aria-label="Play"]');
+  await waitFor(async () => (await pev(() => window.__native.state)) === "playing", 5000, "imported book playing");
+  await sleep(1500);
+  check("iPhone: it plays without making anything", (await pev(() => window.__native.made.length)) === 0);
+  await phone.click('button[aria-label="Pause"]');
 
   // AirDrop / "Open in Narrate": the app gets the file and tells the page.
   const second = { ...pkg, bookId: "0f0f0f0f-aaaa-4bbb-8ccc-123456789abc", title: "A second book", book: JSON.stringify({ ...JSON.parse(pkg.book), id: "0f0f0f0f-aaaa-4bbb-8ccc-123456789abc", title: "A second book" }) };
@@ -476,7 +615,8 @@ async function macToIPhone() {
   check("iPhone: a book file arriving by AirDrop is added by itself", (await pcalls("finishImport")).some((c) => c.options.bookId === second.bookId));
 
   // A file this app can't use: refused with a plain message.
-  const refusal = "This book was made by a newer version of Narrate. Update Narrate on this iPhone (run it from Xcode again), then import it.";
+  const refusal =
+    "This book was prepared before Narrate's narration improved, and its audio can't be used any more. Open the book in Narrate on your Mac, prepare it again, then send it.";
   await pev((m) => (window.__mockImportError = m), refusal);
   await phone.getByRole("button", { name: "Import book" }).click();
   await phone.getByText("Couldn't import this book").waitFor({ timeout: 5000 });
@@ -532,10 +672,17 @@ try {
   const load = (await calls("loadBook"))[0].options;
   check(
     "opening a book sends the whole book to the native side",
-    load.bookId === bookId && load.texts.length === segCount && load.pausesMs.length === segCount && load.chapters.length === segCount && load.chapterTitles.length >= 1,
-    { sentences: load.texts.length, onPage: segCount, pauses: load.pausesMs.filter((p) => p > 0).length, voice: load.voice, rate: load.rate },
+    load.bookId === bookId && load.texts.length > segCount && [load.blockEnds, load.headings, load.chapters].every((x) => x.length === load.texts.length) && load.chapterTitles.length === 3,
+    { sentences: load.texts.length, onPage: segCount, voice: load.plan.voice, rate: load.rate },
   );
-  check("paragraph ends carry pauses (for the native player and its paragraph buttons)", load.pausesMs.includes(320), { distinct: [...new Set(load.pausesMs)], chapterTitles: load.chapterTitles });
+  await waitFor(async () => (await ev(() => window.__native.sections.filter(Boolean).length)) === load.plan.sectionStarts.length, 15000, "the whole plan");
+  const planned = await ev(() => ({ pauses: [...new Set(window.__native.sections.flatMap((x) => x.pauses))].sort((a, b) => a - b), passages: window.__native.sections.flatMap((x) => x.passages).length, silent: window.__native.refs.filter((x) => !x.length).length, first: window.__native.sections[0].passages[0].phonemes }));
+  check(
+    "then how it's spoken, section by section, the listener's first",
+    (await calls("sendSections"))[0].options.planKey === load.plan.key && JSON.parse((await calls("sendSections"))[0].options.sections[0]).from === 0 && planned.passages > 10 && planned.silent === 0,
+    { sections: load.plan.sectionStarts.length, passages: planned.passages, first: planned.first.slice(0, 40) },
+  );
+  check("titles, paragraphs and sentences have their own pauses; paragraph ends are sent separately", planned.pauses.includes(1300) && planned.pauses.includes(1600) && planned.pauses.includes(900) && planned.pauses.some((p) => p > 0 && p < 600) && load.blockEnds.filter(Boolean).length < load.texts.length, { pauses: planned.pauses.filter((p) => p >= 600), titles: load.headings.filter(Boolean).length, paragraphs: load.blockEnds.filter(Boolean).length });
 
   // ── Play: the native side plays, the page follows ──────────────────────────
   await page.click('button[aria-label="Play"]');
@@ -553,7 +700,8 @@ try {
   });
   for (let k = 0; k < 20; k++) {
     const [n, u] = [await native(), await ui()];
-    if (u.activeSeg !== n.index && u.activeSeg !== n.index - 1) mismatches++;
+    // (The two are read one after the other: a sentence may have ended in between.)
+    if (Math.abs(u.activeSeg - n.index) > 1) mismatches++;
     if (u.word) words++;
     await sleep(150);
   }
@@ -595,6 +743,34 @@ try {
   await sleep(500);
   const seekCall = (await calls("seek")).at(-1)?.options;
   const tapState = await native();
+  // Into the middle of a passage: a short starter first, then the book's own passages, whole.
+  const mid = await ev(() => { const M = window.__native; M.stored = {}; M.memory.clear(); return M.refs.findIndex((x, i) => i > 14 && x.length === 1 && x[0].n === 1 && x[0].p.sentences.length >= 3); });
+  if (mid < 0) throw new Error("no passage left to jump into");
+  await ev(() => { window.__native.made = []; window.__native.setCharging(false); });
+  await page.click(`[data-seg="${mid}"]`);
+  await sleep(300);
+  await page.click('button[aria-label="Play"]');
+  await waitFor(async () => (await ev(() => window.__native.made.filter((x) => x.kind === "regular").length)) > 0, 8000, "regular passages after the starter");
+  const made = await ev(() => window.__native.made);
+  const starters = made.filter((x) => x.kind === "starter");
+  check(
+    "after a jump into a passage: a starter from that sentence, the rest of it, then whole passages",
+    made[0].kind === "starter" && made[0].at === mid && starters.every((x) => x.key === made[0].key) && made.findIndex((x) => x.kind === "regular") === starters.length,
+    made.slice(0, 4).map((x) => `${x.kind} ${x.at}+${x.n}`),
+  );
+  await page.click('button[aria-label="Pause"]');
+  await waitFor(async () => (await native()).state === "paused", 3000, "paused after the jump");
+  await ev(() => window.__native.setCharging(true));
+
+  // The lock screen's "next": a paragraph on, though every sentence has a pause after it now.
+  await ev(() => window.__native.remoteNext());
+  await sleep(300);
+  const para = await ev(() => {
+    const el = document.querySelector('[data-active="true"]');
+    const i = Number(el.getAttribute("data-seg"));
+    return { i, was: window.__native.book.blockEnds.lastIndexOf(1, i - 2), first: window.__native.book.blockEnds[i - 1] === 1, firstOnPage: el.parentElement.querySelector("[data-seg]") === el };
+  });
+  check("lock screen: the next button goes to the start of the next paragraph", para.first && para.firstOnPage && para.i > mid, { from: mid, ...para });
   check("tapping a sentence while paused moves the native player there without playing", seekCall?.index === 12 && seekCall?.play === false && tapState.state === "paused", { seekCall, tapState });
 
   // ── Settings: native narrator shown, voice change, engine routing ─────────
@@ -606,8 +782,9 @@ try {
   const loadsBefore = (await calls("loadBook")).length;
   await page.getByRole("combobox", { name: "Voice", exact: true }).click();
   await page.getByRole("option", { name: /Emma/ }).click();
-  await waitFor(async () => (await calls("setVoice")).length > 0, 3000, "setVoice");
-  check("choosing another voice tells the native side (no reload of the book)", (await calls("setVoice")).at(-1).options.voice === "bf_emma" && (await calls("loadBook")).length === loadsBefore, (await calls("setVoice")).at(-1).options);
+  await waitFor(async () => (await calls("setPlan")).length > 0, 8000, "setPlan");
+  const voicePlan = (await calls("setPlan")).at(-1).options.plan;
+  check("choosing another voice sends how that voice speaks (no reload of the book, the listener's part along with it)", voicePlan.voice === "bf_emma" && voicePlan.key !== load.plan.key && voicePlan.sections.length === 1 && (await calls("loadBook")).length === loadsBefore, { voice: voicePlan.voice, pace: voicePlan.pace });
   await page.getByRole("combobox", { name: "Voice runs on" }).click();
   await page.getByRole("option", { name: /Processor only/ }).click();
   await waitFor(async () => (await calls("setRouting")).some((c) => c.options.mode === "cpu"), 3000, "setRouting cpu");
@@ -700,6 +877,93 @@ try {
     reopened.activeSeg !== null && reopened.activeSeg >= nativeAhead && reopened.button === "Pause",
     { pageHadSaved: pageSaved, nativeWasAt: nativeAhead, pageNowAt: reopened.activeSeg, button: reopened.button },
   );
+
+  // ── A pronunciation fix: only what it touches is made again ───────────────
+  await page.click('button[aria-label="Pause"]');
+  // Open the book again at the word's place, so its chapter is on the page.
+  const rare = await ev(() => window.__native.book.texts.findIndex((t) => t.includes("vicarage")));
+  await ev((i) => window.Capacitor.nativePromise("NarrateAudio", "seek", { index: i, play: false }), rare);
+  await ev(() => { location.hash = ""; });
+  await page.waitForSelector("text=Library");
+  await ev((id) => { window.__native.calls = []; location.hash = `#book-${id}`; }, bookId);
+  await page.waitForSelector(`[data-seg="${rare}"]`);
+  const keysOf = () => ev(() => window.__native.refs.map((x) => x.map((y) => y.key).join()));
+  await waitFor(async () => (await ev(() => window.__native.sections.filter(Boolean).length)) === load.plan.sectionStarts.length, 15000, "the whole plan again");
+  await ev(() => { const M = window.__native; for (const x of M.refs.flat()) M.stored[M.book.bookId + "|" + M.voice].add(x.key); M.made = []; });
+  const keysBefore = await keysOf();
+  await page.locator(`[data-seg="${rare}"]`).scrollIntoViewIfNeeded();
+  await ev((i) => {
+    const el = document.querySelector(`[data-seg="${i}"]`);
+    const walker = document.createTreeWalker(el, NodeFilter.SHOW_TEXT);
+    for (let n = walker.nextNode(); n; n = walker.nextNode()) {
+      const at = n.data.indexOf("vicarage");
+      if (at < 0) continue;
+      const range = document.createRange();
+      range.setStart(n, at);
+      range.setEnd(n, at + "vicarage".length);
+      getSelection().removeAllRanges();
+      getSelection().addRange(range);
+      document.dispatchEvent(new Event("selectionchange"));
+      el.dispatchEvent(new MouseEvent("mouseup", { bubbles: true }));
+      return;
+    }
+  }, rare);
+  await page.getByRole("button", { name: "Fix pronunciation" }).click();
+  const dialog = page.getByRole("dialog");
+  await dialog.getByPlaceholder("kun-tree").fill("vick-er-idge house");
+  await dialog.getByRole("button", { name: "Hear the new pronunciation" }).click();
+  await waitFor(async () => (await ev(() => window.__native.spoken.length)) > 0, 5000, "the preview");
+  await dialog.getByRole("button", { name: "Hear it as it's said now" }).click();
+  await waitFor(async () => (await ev(() => window.__native.spoken.length)) > 1, 5000, "the preview of the present pronunciation");
+  const [tried, now] = await ev(() => window.__native.spoken.slice(-2));
+  check("the preview says the word with the new sounds, before it's saved", tried !== now && /hˈWs/.test(tried) && !/hˈWs/.test(now), { tried, now });
+  await dialog.locator('button[type="submit"]').click();
+  await waitFor(async () => (await calls("setPlan")).length > 0, 8000, "setPlan after the fix");
+  await waitFor(async () => (await ev(() => window.__native.sections.filter(Boolean).length)) === load.plan.sectionStarts.length, 15000, "the whole plan after the fix");
+  await page.keyboard.press("Escape");
+  const keysAfter = await keysOf();
+  const changed = keysAfter.map((k, i) => (k === keysBefore[i] ? -1 : i)).filter((i) => i >= 0);
+  await ev((id) => window.Capacitor.nativePromise("NarrateAudio", "prepareBook", { bookId: id }), bookId);
+  await waitFor(async () => ev(() => window.__native.done === window.__native.book.texts.length), 15000, "the book made complete again");
+  const remade = await ev(() => window.__native.made.map((x) => x.key));
+  const leftOver = await ev(() => { const M = window.__native; const used = new Set(M.refs.flat().map((x) => x.key)); return [...M.stored[M.book.bookId + "|" + M.voice]].filter((k) => !used.has(k)).length; });
+  check(
+    "a pronunciation fix remakes only the passages it touches, and their old audio goes",
+    changed.includes(rare) && changed.length <= 15 && remade.length > 0 && remade.length <= 5 && leftOver === 0,
+    { sentence: rare, changedSentences: changed.length, of: keysAfter.length, passagesRemade: remade.length },
+  );
+
+  // ── The page is suspended before the whole plan is there ──────────────────
+  await ev(() => { location.hash = ""; });
+  await page.waitForSelector("text=Library");
+  await ev((id) => {
+    const M = window.__native;
+    M.plans = {}; M.stored = {}; M.made = []; M.oldAudio = 512;
+    delete M.places[id];
+    M.setCharging(false);
+    M.holdAfter = 1; // the rest of the plan doesn't get through
+  }, bookId);
+  await ev((id) => { const k = "narrate-progress"; const s = JSON.parse(localStorage.getItem(k)); s.state.progress[id].position.segment = 0; localStorage.setItem(k, JSON.stringify(s)); }, bookId);
+  await ev((id) => (location.hash = `#book-${id}`), bookId);
+  await page.waitForSelector("[data-seg]");
+  await waitFor(async () => (await ev(() => window.__native.sections.filter(Boolean).length)) === 1, 8000, "the first section");
+  check("audio from before passages: the page says it's being made again", await page.getByText("This book's audio is being made again.").first().waitFor({ timeout: 4000 }).then(() => true, () => false));
+  const from = await ev(() => window.__native.sections.find(Boolean).to);
+  await page.click(`[data-seg="${from - 3}"]`);
+  await sleep(200);
+  if ((await native()).state !== "playing") await page.click('button[aria-label="Play"]');
+  await waitFor(async () => (await native()).state === "playing", 5000, "playing the end of what's there");
+  await ev(() => window.__native.sleep());
+  await waitFor(async () => (await native()).state === "loading", 15000, "running out in the background");
+  const ranOut = await native();
+  check("in the background it plays all it has, then waits", ranOut.index === from, { at: ranOut.index, sectionsThere: await ev(() => window.__native.sections.filter(Boolean).length) });
+  await ev(() => { window.__native.calls = []; window.__native.wake(); });
+  await waitFor(async () => (await native()).state === "playing", 8000, "playing again after waking");
+  await waitFor(async () => (await ev(() => window.__native.sections.filter(Boolean).length)) === load.plan.sectionStarts.length, 8000, "the rest of the plan");
+  await sleep(400);
+  const awake = await ui();
+  check("back in the app: the page sends the rest and playback goes on by itself", awake.button === "Pause" && awake.activeSeg >= from, { at: awake.activeSeg, sent: (await calls("sendSections")).length });
+  await ev(() => window.__native.setCharging(true));
 
   // ── A model that can't load: falls back like the web version ──────────────
   await page.click('button[aria-label="Pause"]');

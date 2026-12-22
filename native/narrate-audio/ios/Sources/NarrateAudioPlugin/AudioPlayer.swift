@@ -198,18 +198,23 @@ final class AudioPlayer {
 
     // MARK: One-off texts
 
-    func playAside(samples: [Float], store: ClipStore, completion: @escaping (Bool) -> Void) throws {
+    /// Clear the way for a new text.
+    func beginAside() {
         asideEpoch += 1
-        let myEpoch = asideEpoch
         asidePlayer.stop()
-        let buffer = try store.makeBuffer(samples, extraSilenceFrames: 1200)
+    }
+
+    /// Add a piece of it after the ones before; `whenHeard` is called once this piece has been played.
+    func addAside(samples: [Float], pauseFrames: Int, store: ClipStore, whenHeard: (() -> Void)? = nil) throws {
+        let myEpoch = asideEpoch
+        let buffer = try store.makeBuffer(samples, extraSilenceFrames: pauseFrames)
         asidePlayer.scheduleBuffer(buffer, at: nil, options: [], completionCallbackType: .dataPlayedBack) { [weak self] _ in
             DispatchQueue.main.async {
                 guard let self, self.asideEpoch == myEpoch else { return }
-                completion(true)
+                whenHeard?()
             }
         }
-        asidePlayer.play()
+        if !asidePlayer.isPlaying { asidePlayer.play() }
     }
 
     func stopAside() {

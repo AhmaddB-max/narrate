@@ -10,6 +10,13 @@
 // when the page becomes visible again, background auto-save filling
 // IndexedDB, the reading position being persisted, and "Copy diagnostics".
 //
+// Passages (docs/BRIEF-voice-integration.md): the fake worker runs the real
+// worker's code on fake model output (a duration per token, several sentences
+// per pass). Checked: no passage made twice, a starter first and then the
+// regular plan, sentence by sentence when a passage can't be split, pauses as
+// planned (measured in the audio itself), a pronunciation fix remaking only
+// the passages it touches, and audio from before passages being cleared out.
+//
 // Energy (docs/BRIEF-heat-battery.md): read-ahead works in bursts (generation
 // stops once the buffer is full and resumes at the low-water mark), nothing is
 // saved in the background while "Only while charging" is set and the device
@@ -35,6 +42,8 @@ if (!existsSync(path.join(DIST, "index.html"))) throw new Error("Run `npm run bu
 const ONLY = process.argv[2]; // optional: run a single phase by name
 const SECS_PER_CHAR = 0.03;
 const SYNTH_MS = 300;
+const RARE = "vicarage";
+const LIVELY = "af_heart^af_jessica*0.35";
 const RATE = 2;
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 const results = {};
@@ -105,7 +114,10 @@ async function makePdf() {
     newPage();
     line(`Chapter ${c}`, bold, 22, 40);
     for (let p = 0; p < 22; p++) {
-      const para = Array.from({ length: 3 + Math.floor(rnd() * 3) }, sentence).join(" ");
+      const sentences = Array.from({ length: 3 + Math.floor(rnd() * 3) }, sentence);
+      // One word that occurs once in the book, for the pronunciation fix.
+      if (c === 2 && p === 9) sentences[1] = `The keeper walked to the ${RARE} that evening.`;
+      const para = sentences.join(" ");
       for (const l of wrap(para, body, 12)) line(l, body, 12, 16);
       y -= 12;
     }
@@ -188,6 +200,41 @@ const sessionMode = () => ev(() => {
 });
 const diagEvents = () => ev(() => JSON.parse(localStorage.getItem("narrate-diagnostics") ?? '{"events":[]}').events);
 
+/** What the voice worker made: { key, voice, starter, sentences, passes, apart, clips, t }. */
+const made = () => ev(() => window.__narrateTest.workerLog.filter((m) => m.type === "synth"));
+/** Keys of the stored clips of a book (and voice), from IndexedDB itself. */
+const storedKeys = (prefix) =>
+  ev(
+    (prefix) =>
+      new Promise((resolve) => {
+        const req = indexedDB.open("narrate-audio");
+        req.onsuccess = () => {
+          const keys = req.result.transaction("clips").objectStore("clips").getAllKeys();
+          keys.onsuccess = () => {
+            req.result.close();
+            resolve(keys.result.map(String).filter((k) => k.startsWith(prefix)));
+          };
+        };
+      }),
+    prefix,
+  );
+/** Clip keys the book's regular plan needs for a voice (null while the text is still being prepared). */
+const wantedKeys = (bookId, voice) =>
+  ev(
+    ([bookId, voice]) => {
+      const n = window.__narrateTest.narrator;
+      const book = n.speechFor(n.index, voice);
+      const out = [];
+      for (let i = 0; i < book.length; i++) {
+        const refs = book.clips(i);
+        if (!refs) return null;
+        for (const r of refs) out.push(`${bookId}|${voice}|${r.key}`);
+      }
+      return out;
+    },
+    [bookId, voice],
+  );
+
 async function waitFor(fn, timeout, what) {
   const start = Date.now();
   while (Date.now() - start < timeout) {
@@ -207,14 +254,47 @@ try {
   await page.setInputFiles('input[type="file"]', pdf);
   await waitFor(async () => /^#edit-/.test(await ev(() => location.hash)), 30000, "import");
   const bookId = (await ev(() => location.hash)).replace("#edit-", "");
+  // Audio as an earlier version stored it: one clip per sentence, keyed by a hash of its text. 60 for this book, 1 for another.
+  await ev(async (id) => {
+    const put = (name, store, value) =>
+      new Promise((resolve, reject) => {
+        const req = indexedDB.open(name);
+        req.onupgradeneeded = () => req.result.createObjectStore(store);
+        req.onerror = () => reject(req.error);
+        req.onsuccess = () => {
+          const tx = req.result.transaction(store, "readwrite");
+          for (let k = 0; k < 60; k++) tx.objectStore(store).put(value, `${id}|af_heart|old${k.toString(36)}hash`);
+          tx.objectStore(store).put(value, "another-book|af_heart|oldhash");
+          tx.oncomplete = () => {
+            req.result.close();
+            resolve();
+          };
+        };
+      });
+    await put("narrate-audio", "clips", new Blob([new Uint8Array(1000)], { type: "audio/mpeg" }));
+    await put("narrate-timings", "timings", { v: 1, sr: 24000, parts: [] });
+  }, bookId);
   await ev((id) => (location.hash = `#book-${id}`), bookId);
   await page.waitForSelector("[data-seg]");
+  {
+    const toast = await page.waitForSelector("text=Improved narration", { timeout: 5000 }).then((x) => x.innerText(), () => null);
+    const left = await waitFor(async () => {
+      const k = await storedKeys("");
+      return k.some((x) => x.startsWith(bookId)) ? null : k;
+    }, 5000, "old audio to be cleared");
+    check("a book's audio from before passages is cleared out when it's opened, and the page says so", Boolean(toast) && left.length === 1 && left[0].startsWith("another-book"), { toast, left });
+  }
   const segs = await ev(() => window.__narrateTest.narrator.index.segments.map((s) => [s.text.length, s.isHeading, s.endsBlock, s.text]));
   const chapters = new Set(await ev(() => window.__narrateTest.narrator.index.segments.map((s) => s.chapterIndex))).size;
-  const uniqueTexts = new Set(segs.map((s) => s[3])).size;
-  results.book = { sentences: segs.length, unique: uniqueTexts, chapters, audioMinutes: +(segs.reduce((a, s) => a + Math.max(0.4, s[0] * SECS_PER_CHAR), 0) / 60).toFixed(1) };
+  results.book = { sentences: segs.length, chapters, audioMinutes: +(segs.reduce((a, s) => a + Math.max(0.4, s[0] * SECS_PER_CHAR), 0) / 60).toFixed(1) };
   console.log("book", results.book);
-  const expected = (i) => Math.max(0.4, segs[i][0] * SECS_PER_CHAR) + (segs[i][1] ? 0.75 : segs[i][2] ? 0.32 : 0);
+  // How long each sentence takes with its pause: read from the chunks as they're played (their decoded length is checked too).
+  await ev(() => {
+    window.__secs = {};
+    setInterval(() => {
+      for (const e of window.__narrateTest.narrator.session?.chunk?.entries ?? []) window.__secs[e.index] = e.next - e.start;
+    }, 300);
+  });
 
   // ── Phase 1: start + continuous playback ──────────────────────────────────
   // Small read-ahead marks (listening seconds) so several bursts fit in this phase; on battery at first.
@@ -326,6 +406,8 @@ try {
   const changes = p1.filter((e) => e.e === "player" && e.status === "playing");
   const segTimes = [];
   for (const e of changes) if (!segTimes.length || segTimes[segTimes.length - 1].index !== e.index) segTimes.push(e);
+  const secsOf = await ev(() => window.__secs);
+  const expected = (i) => secsOf[i] ?? NaN;
   let worstExtra = 0;
   let wall = 0;
   let audio = 0;
@@ -392,6 +474,53 @@ try {
     results.words = { sentences: indexes.length, backwards, shown, total };
     check("word highlight moves forward word by word", indexes.length > 20 && backwards === 0, results.words);
     check("word highlight reaches nearly every word", total > 0 && shown / total > 0.85, `${shown} of ${total} words lit`);
+  }
+
+  {
+    // From the first sentence: one short passage (a starter, or the regular one where it is short), then on in order.
+    const m = (await made()).slice(0, 4);
+    results.starter = m.map((x) => `${x.starter ? "starter" : "regular"} ${x.sentences[0]}–${x.sentences[x.sentences.length - 1]}`);
+    const inOrder = m.every((x, j) => x.sentences[0] === (j ? m[j - 1].sentences[m[j - 1].sentences.length - 1] + 1 : 0));
+    check("begins with a short passage and goes on without gaps or repeats", inOrder && m[0].sentences.length <= 2, results.starter);
+    const several = (await made()).filter((x) => x.sentences.length > 1).length;
+    check("several sentences are spoken in one pass, each with its own clip", several > 5 && (await made()).every((x) => x.passes === 1 && x.clips === x.sentences.length), `${several} of ${(await made()).length} passes`);
+  }
+
+  // The pauses in the audio that is really played, sentence by sentence, against the plan.
+  const pauses = await ev(async () => {
+    const n = window.__narrateTest.narrator;
+    const { chunk, book } = n.session;
+    const buf = await (await fetch(window.__narrateTest.audio.src)).arrayBuffer();
+    const audio = await new OfflineAudioContext(1, 24000, 24000).decodeAudioData(buf);
+    const d = audio.getChannelData(0);
+    // Loud: any sample in the 4 ms around (a tone crosses zero all the time).
+    const loud = (i) => {
+      for (let k = Math.max(0, i - 48); k < Math.min(d.length, i + 48); k++) if (Math.abs(d[k]) > 0.02) return true;
+      return false;
+    };
+    const out = [];
+    for (let k = 0; k + 1 < chunk.entries.length; k++) {
+      const a = chunk.entries[k];
+      const b = chunk.entries[k + 1];
+      // From the middle of sentence a's sound to the first sound of b.
+      let first = Math.round((b.start + 0.12) * 24000);
+      while (first > 0 && loud(first)) first--;
+      while (first < d.length && !loud(first)) first++;
+      let last = first - 1;
+      while (last > 0 && !loud(last)) last--;
+      // The voice's own pause stays when it is longer than the planned one: quiet edges of both clips, plus what MP3 adds.
+      const [x, y] = [a, b].map((e) => n.session.clip(n.session.partsOf(e.index)[0]));
+      const own = Math.round((x.timing.tail + y.timing.lead) / 24 + (x.seconds - x.timing.length / 24000) * 1000);
+      const planned = book.pauseAfter(a.index);
+      out.push({ i: a.index, heard: Math.round((first - last) / 24) + 4, planned, own, want: Math.max(planned, own) });
+    }
+    return out;
+  });
+  {
+    const off = pauses.filter((p) => Math.abs(p.heard - p.want) > 30);
+    const kinds = new Set(pauses.map((p) => (p.planned >= 900 ? "paragraph" : "sentence")));
+    results.pauses = { count: pauses.length, worstMs: Math.max(...pauses.map((p) => Math.abs(p.heard - p.want))), sample: pauses.slice(0, 6) };
+    check("pauses in the audio follow the plan (sentence and paragraph ends)", pauses.length > 5 && kinds.size === 2 && off.length === 0, results.pauses);
   }
 
   // Validate the current chunk decodes to its full length.
@@ -523,7 +652,7 @@ try {
   {
     await ev(() => window.__narrateTest.setFake({ hang: true }));
     const t1 = Date.now();
-    await ev(() => window.__narrateTest.settings.getState().setVoice("kokoro", "af_bella"));
+    await ev(() => window.__narrateTest.settings.getState().setVoice("kokoro", "af_heart^af_jessica*0.35"));
     await waitFor(async () => (await diagEvents()).some((e) => e.k === "stall" && e.t >= t1), 60000, "stall detected");
     results.hungWorkerDetectMs = Date.now() - t1;
     await ev(() => window.__narrateTest.setFake({ hang: false })); // a restarted worker will work again
@@ -536,6 +665,8 @@ try {
       recoverMs: results.hungWorkerRecoverMs,
       events: ds,
     });
+    const voices = new Set((await made()).slice(-1).map((x) => x.voice));
+    check("the blended voice “Heart, livelier” plays", voices.has(LIVELY), [...voices]);
   }
 
   // ── Phase 7: worker stays hung: device voice for that sentence (level 3), then back ─
@@ -573,6 +704,83 @@ try {
     await waitFor(async () => (await state()).status === "playing", 5000, "play after outside pause");
   }
 
+  // ── Phase 7b2: a passage that can't be cut is spoken sentence by sentence; nothing is skipped ─
+  for (const durations of ["wrong", "none"]) {
+    await ev(() => window.__setCharging(false)); // only the player asks for audio now
+    await sleep(2500);
+    await ev((d) => window.__narrateTest.setFake({ durations: d }), durations);
+    // A voice nothing was made for yet, and a sentence in the middle of a passage.
+    await ev((v) => window.__narrateTest.settings.getState().setVoice("kokoro", v), durations === "wrong" ? "am_puck" : "am_fenrir");
+    const n0 = (await made()).length;
+    const from = 100;
+    const tl = await logClock();
+    await ev((i) => window.__narrateTest.narrator.seek(i, { autoplay: true }), from);
+    const heardSoFar = async () => [...new Set((await logSince(tl)).filter((e) => e.e === "player" && e.status === "playing" && e.index >= from && e.index <= from + 9).map((e) => e.index))];
+    await waitFor(async () => (await heardSoFar()).length === 10 && (await state()).index >= from + 9, 60000, `playing on with ${durations} durations`).catch(() => {});
+    const m = (await made()).slice(n0).filter((x) => x.voice === (durations === "wrong" ? "am_puck" : "am_fenrir"));
+    const heard = await heardSoFar();
+    const several = m.filter((x) => x.sentences.length > 1);
+    const passes = several.every((x) => x.passes === x.sentences.length + (durations === "wrong" ? 1 : 0));
+    results[`apart_${durations}`] = { passages: m.length, several: several.length, reason: several[0]?.apart, heard };
+    check(
+      durations === "wrong" ? "a passage that can't be split is spoken sentence by sentence" : "a model without durations speaks sentence by sentence",
+      several.length > 2 && several.every((x) => x.apart && x.clips === x.sentences.length) && passes && heard.length === 10,
+      results[`apart_${durations}`],
+    );
+    await ev(() => window.__narrateTest.setFake({ durations: "ok" }));
+  }
+  await ev(() => window.__setCharging(true));
+  await ev(() => window.__narrateTest.settings.getState().setVoice("kokoro", "af_heart"));
+
+  // ── Phase 7b3: jump into the middle of a passage that isn't there: starter, rest, regular ─
+  {
+    await ev(() => window.__setCharging(false));
+    await ev(() => window.__narrateTest.settings.getState().setVoice("kokoro", "bm_george"));
+    await waitFor(async () => (await state()).status === "playing", 10000, "playing with another voice");
+    const target = await ev(() => {
+      const n = window.__narrateTest.narrator;
+      const book = n.speechFor(n.index, "bm_george");
+      for (let i = 60; i < book.length; i++) {
+        const r = book.clips(i)?.[0];
+        if (r && r.n === 1 && r.passage.sentences.length >= 4) return i;
+      }
+      return -1;
+    });
+    await sleep(3000);
+    const n0 = (await made()).length;
+    const tSeek = Date.now();
+    await ev((i) => window.__narrateTest.narrator.seek(i), target);
+    await waitFor(async () => {
+      const s = await state();
+      return s.index === target && s.status === "playing" && !s.paused && (await sessionMode()) === "playing";
+    }, 10000, "seek into a passage");
+    const seekMs = Date.now() - tSeek;
+    await waitFor(async () => (await made()).slice(n0).filter((x) => x.voice === "bm_george" && !x.starter && x.sentences[0] > target).length >= 2, 15000, "regular passages after the starter");
+    const m = (await made()).slice(n0).filter((x) => x.voice === "bm_george");
+    const k = m.findIndex((x) => x.starter && x.sentences[0] === target);
+    const after = m.slice(k);
+    const inOrder = after.every((x, j) => j === 0 || x.sentences[0] === after[j - 1].sentences[after[j - 1].sentences.length - 1] + 1);
+    const lastStarter = after.map((x) => x.starter).lastIndexOf(true);
+    const starterKeys = after.filter((x) => x.starter).map((x) => x.key);
+    const kept = (await storedKeys(`${bookId}|bm_george|`)).filter((x) => starterKeys.some((y) => x.includes(`|${y}.`)));
+    const times = await ev((n) => window.__narrateTest.workerLog.filter((x) => x.type === "synth").slice(n).map((x) => Math.round(performance.timeOrigin + x.t)), n0);
+    results.jump = { target, seekMs, workerMs: times.slice(0, 6).map((t) => t - tSeek), first: (await made()).slice(n0).slice(0, 3).map((x) => `${x.voice} ${x.starter} ${x.sentences}`), made: after.slice(0, 5).map((x) => `${x.starter ? "starter" : "regular"} ${x.sentences[0]}–${x.sentences[x.sentences.length - 1]}`), startersStored: kept.length };
+    check("a jump into a passage: starter from that sentence, then the regular plan; starters aren't stored", k >= 0 && inOrder && lastStarter >= 0 && lastStarter <= 2 && after.slice(lastStarter + 1).length >= 2 && kept.length === 0, results.jump);
+    // Skipping about near the jump finds what was just made.
+    const n1 = (await made()).filter((x) => x.starter).length;
+    await ev((i) => window.__narrateTest.narrator.seek(i), target); // (it has played on meanwhile)
+    await waitFor(async () => (await state()).index === target && (await sessionMode()) === "playing", 5000, "the same place again");
+    await ev(() => window.__narrateTest.narrator.next());
+    await waitFor(async () => (await state()).index === target + 1 && (await sessionMode()) === "playing", 5000, "next sentence after a jump");
+    await ev(() => window.__narrateTest.narrator.prev());
+    await waitFor(async () => (await state()).index === target && (await sessionMode()) === "playing", 5000, "previous sentence after a jump");
+    await sleep(800);
+    check("next and previous after a jump make nothing new", (await made()).filter((x) => x.starter).length === n1, `${(await made()).filter((x) => x.starter).length - n1} new starters`);
+    await ev(() => window.__setCharging(true));
+    await ev(() => window.__narrateTest.settings.getState().setVoice("kokoro", "af_heart"));
+    await waitFor(async () => (await sessionMode()) === "playing", 20000, "back to the first voice");
+  }
+
   // ── Phase 7c: end of the book ─────────────────────────────────────────────
   {
     const total = await ev(() => window.__narrateTest.player.getState().total);
@@ -592,25 +800,50 @@ try {
       return j && j.voice === "af_heart" && j.done >= j.total && !j.running;
     }, 240000, "auto-save to finish");
     const j = await job(bookId);
-    const idbCount = await ev(
-      (id) =>
-        new Promise((resolve) => {
-          const req = indexedDB.open("narrate-audio");
-          req.onsuccess = () => {
-            const db = req.result;
-            const keys = db.transaction("clips").objectStore("clips").getAllKeys();
-            keys.onsuccess = () => resolve(keys.result.filter((k) => String(k).startsWith(`${id}|af_heart|`)).length);
-          };
-        }),
-      bookId,
-    );
-    results.autosave = { job: j, idbClips: idbCount, uniqueSentences: uniqueTexts, waitedMs: Date.now() - t1 };
+    const wanted = await wantedKeys(bookId, "af_heart");
+    const have = new Set(await storedKeys(`${bookId}|af_heart|`));
+    const missing = wanted.filter((k) => !have.has(k)).length;
+    results.autosave = { job: j, idbClips: have.size, planned: wanted.length, missing, waitedMs: Date.now() - t1 };
     const autoEvents = (await diagEvents()).filter((e) => e.k.startsWith("autosave")).map((e) => e.k);
-    check("auto-save stores every sentence in IndexedDB", idbCount >= uniqueTexts, { ...results.autosave, autoEvents });
+    check("auto-save stores every sentence of the plan in IndexedDB", missing === 0 && j.done === segs.length, { ...results.autosave, autoEvents });
     await page.click('button[aria-label="Offline narration"]');
     const text = await page.locator("[data-radix-popper-content-wrapper]").innerText();
     check("offline popover shows the book as saved", /Ready to listen offline/.test(text), text.split("\n")[0]);
     await page.keyboard.press("Escape");
+  }
+
+  // ── Phase 8b: nothing was made twice; a pronunciation fix remakes only what it touches ─
+  {
+    const counts = new Map();
+    for (const x of await made()) counts.set(`${x.voice}|${x.key}`, (counts.get(`${x.voice}|${x.key}`) ?? 0) + 1);
+    const twice = [...counts.values()].filter((n) => n > 1).length;
+    results.passages = { made: counts.size, twice };
+    check("no passage was made twice (player, seeks and saving share them)", counts.size > 100 && twice === 0, results.passages);
+
+    const rare = segs.findIndex((s) => s[3].includes(RARE));
+    const before = await wantedKeys(bookId, "af_heart");
+    const n0 = (await made()).length;
+    await ev((w) => window.__narrateTest.pronunciations.getState().save(w, "vick-er-idge house"), RARE);
+    const after = await waitFor(() => wantedKeys(bookId, "af_heart"), 20000, "the book to be prepared again");
+    const changed = after.filter((k) => !before.includes(k));
+    await waitFor(async () => {
+      const have = new Set(await storedKeys(`${bookId}|af_heart|`));
+      const j = await job(bookId);
+      return after.every((k) => have.has(k)) && have.size === new Set(after).size && !j.running;
+    }, 60000, "the changed passages to be remade and the old ones removed");
+    const redone = (await made()).slice(n0).filter((x) => x.voice === "af_heart" && !x.starter);
+    results.fix = { sentence: rare, clipsChanged: changed.length, of: after.length, passagesRemade: redone.length, sentences: redone.flatMap((x) => x.sentences) };
+    check("a pronunciation fix remakes only the passages it touches, and their old audio goes", rare > 0 && changed.length > 0 && changed.length <= 15 && results.fix.sentences.includes(rare) && results.fix.sentences.length === changed.length, results.fix);
+
+    // The preview of an unsaved pronunciation: said with that sound, not stored.
+    const n1 = (await made()).length;
+    await ev((w) => window.__narrateTest.narrator.previewPronunciation(w, { word: w, say: "vick-ridge" }), RARE);
+    await waitFor(async () => (await ev(() => window.__narrateTest.player.getState().aside)) === "idle", 10000, "the preview to end");
+    await ev((w) => window.__narrateTest.narrator.previewPronunciation(w), RARE);
+    await waitFor(async () => (await ev(() => window.__narrateTest.player.getState().aside)) === "idle", 10000, "the second preview to end");
+    const previews = (await made()).slice(n1).filter((x) => x.sentences.length === 1);
+    const asides = await storedKeys("aside|");
+    check("previews speak the word both ways and store nothing", previews.length >= 2 && new Set(previews.map((x) => x.key)).size >= 2 && asides.length === 0, { made: previews.length, stored: asides.length });
   }
 
   // ── Phase 9: position survives a reload ───────────────────────────────────
@@ -656,6 +889,59 @@ try {
     check("Settings shows 'Save the whole book in the background'", /Only while charging/.test(saveSetting), saveSetting);
     const voiceRunsOn = await page.getByRole("combobox", { name: "Voice runs on" }).innerText();
     check("Settings shows 'Voice runs on'", /Automatic/.test(voiceRunsOn), voiceRunsOn);
+  }
+
+  // ── Phase 11: the offline app with a British voice: its dictionary is kept only once it's needed ─
+  {
+    const ctx = await browser.newContext({ viewport: { width: 1280, height: 900 } }); // service worker allowed
+    await ctx.addInitScript(INIT);
+    const p = await ctx.newPage();
+    const cached = () =>
+      p.evaluate(async () => {
+        const out = [];
+        for (const name of await caches.keys()) for (const r of await (await caches.open(name)).keys()) if (/lexicon-/.test(r.url)) out.push(`${name.startsWith("workbox-precache") ? "precache" : name}: ${r.url.replace(/^.*\/(lexicon-\w\w).*$/, "$1")}`);
+        return out.sort();
+      });
+    await p.goto(BASE);
+    await p.setInputFiles('input[type="file"]', pdf);
+    await p.waitForFunction(() => /^#edit-/.test(location.hash), null, { timeout: 30000 });
+    const id = (await p.evaluate(() => location.hash)).replace("#edit-", "");
+    await p.evaluate(() => navigator.serviceWorker.ready.then(() => true));
+    await p.waitForFunction(async () => (await caches.keys()).some((k) => k.startsWith("workbox-precache")), null, { timeout: 30000 });
+    await sleep(2000);
+    const atInstall = await cached();
+    // Choose George, save the whole book.
+    await p.evaluate((id) => {
+      window.__narrateTest.settings.getState().setVoice("kokoro", "bm_george");
+      window.__narrateTest.settings.getState().set({ backgroundSave: "always" });
+      window.__narrateTest.setFake({ synthMs: 5 });
+      location.hash = `#book-${id}`;
+    }, id);
+    await p.waitForSelector("[data-seg]");
+    await p.click('button[aria-label="Offline narration"]');
+    await p.getByRole("button", { name: /Save whole book|Continue saving/ }).click();
+    await p.waitForFunction((id) => { const j = window.__narrateTest.offline.getState().jobs[id]; return j && j.voice === "bm_george" && j.done > 0 && j.done === j.total && !j.running; }, id, { timeout: 180000 });
+    const afterSaving = await cached();
+    // No connection, a fresh start: the book opens, counts as saved and plays, and the voice makes nothing.
+    await ctx.setOffline(true);
+    server.closeAllConnections();
+    await p.reload();
+    await p.waitForSelector("[data-seg]", { timeout: 20000 });
+    await p.click('button[aria-label="Play"]');
+    await p.waitForFunction(() => window.__narrateTest.player.getState().status === "playing" && window.__narrateTest.audio.currentTime > 1 && !window.__narrateTest.audio.loop, null, { timeout: 15000 }).catch(() => {});
+    const played = await p.evaluate((id) => ({ status: window.__narrateTest.player.getState().status, ct: window.__narrateTest.audio.currentTime, loop: window.__narrateTest.audio.loop, made: window.__narrateTest.workerLog.filter((m) => m.type === "synth").length, job: window.__narrateTest.offline.getState().jobs[id] }), id);
+    results.british = { atInstall, afterSaving, played };
+    check("only the American dictionary is stored at install", atInstall.length === 1 && atInstall[0] === "precache: lexicon-us", atInstall);
+    check("the British one is kept once a British voice is chosen", afterSaving.includes("narrate-dictionaries: lexicon-gb"), afterSaving);
+    check("a book saved with a British voice opens and plays with no connection", played.status === "playing" && played.ct > 1 && !played.loop && played.made === 0, played);
+    // The credits are part of the app.
+    await p.click('button[aria-label="Settings"]');
+    await p.getByRole("button", { name: "Show credits" }).click();
+    await p.getByText("Full notices").click();
+    const credits = await p.getByRole("dialog", { name: "Credits" }).innerText();
+    check("Credits open offline, with Kokoro and CMUdict's notice", /Kokoro-82M/.test(credits) && /Redistributions in binary form must reproduce/.test(credits) && /misaki/.test(credits), `${credits.length} characters`);
+    await p.screenshot({ path: path.join(OUT, "credits.png") });
+    await ctx.close();
   }
 } catch (e) {
   failures.push(`crashed: ${e.message}`);

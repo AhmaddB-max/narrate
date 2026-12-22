@@ -10,9 +10,10 @@ import { useLibraryStore } from "@/lib/store/library-store";
 import { useProgressStore } from "@/lib/store/progress-store";
 import { usePronunciationStore } from "@/lib/store/pronunciation-store";
 import { useSettingsStore } from "@/lib/store/settings-store";
-import { PRONUNCIATION_VERSION, wordKey, type Pronunciation } from "@/lib/text/pronounce";
+import { wordKey, type Pronunciation } from "@/lib/text/pronounce";
 import type { Book, Bookmark, BookProgress } from "@/types/book";
 import { DEFAULT_KOKORO_VOICE, KOKORO_VOICES } from "../kokoro/voices";
+import { NARRATION_VERSION } from "./speech";
 import { NarrateAudio, type NativeExportResult, type NativePendingImport, type NativePlatformInfo } from "./bridge";
 
 /**
@@ -23,9 +24,10 @@ import { NarrateAudio, type NativeExportResult, type NativePendingImport, type N
  * generating at all.
  *
  * The file carries the book as stored here, every sentence's audio and word
- * timings, and these extras: your place and bookmarks, and your
- * pronunciations (the stored audio is keyed by the spoken text, so the iPhone
- * needs the same pronunciations to find it).
+ * timings, the book's plan (how it is spoken, so the iPhone needn't work that
+ * out), and these extras: your place and bookmarks, and your pronunciations
+ * (the stored audio is keyed by its sounds, so the iPhone needs the same
+ * pronunciations to find it).
  *
  * Native-only: the web version stores its narration differently (MP3 in the
  * browser's storage) and can't read or write these files.
@@ -37,8 +39,8 @@ export interface PackageExtras {
   bookmarks?: Bookmark[];
   stateUpdatedAt?: number;
   pronunciations?: Pronunciation[];
-  /** Built-in pronunciation fixes version (lib/text/pronounce); it is part of the audio's key. */
-  pronunciationVersion: string;
+  /** Version of the rules that turn text into sound (./speech.ts); another one may sound, and be stored, differently. */
+  narrationVersion?: string;
 }
 
 interface PackageState {
@@ -119,7 +121,7 @@ export async function exportBookFile(bookId: string): Promise<NativeExportResult
     bookmarks: p.bookmarks[bookId],
     stateUpdatedAt: p.stateUpdatedAt[bookId],
     pronunciations: usePronunciationStore.getState().entries,
-    pronunciationVersion: PRONUNCIATION_VERSION,
+    narrationVersion: NARRATION_VERSION,
   };
   usePackageStore.setState({ exporting: { bookId, done: 0, total: 0 } });
   try {
@@ -242,7 +244,7 @@ async function addImported(p: NativePendingImport) {
     progress.applyRemoteState(book.id, extras.progress, extras.bookmarks ?? [], extras.stateUpdatedAt ?? Date.now());
   }
 
-  // The stored audio is keyed by the spoken text: add the Mac's pronunciations this iPhone doesn't have.
+  // The stored audio is keyed by its sounds: add the Mac's pronunciations this iPhone doesn't have.
   const pron = usePronunciationStore.getState();
   let added = 0;
   for (const e of extras?.pronunciations ?? []) {
@@ -260,7 +262,7 @@ async function addImported(p: NativePendingImport) {
   const notes = [
     `${p.clips.toLocaleString()} sentences in ${voiceName(p.voice)}'s voice${switched ? " (now your narrator voice)" : ""}, ${formatBytes(p.bytes)}.`,
     added ? `${added} pronunciation${added === 1 ? "" : "s"} from your Mac added.` : "",
-    extras && extras.pronunciationVersion !== PRONUNCIATION_VERSION ? "Made with another version of Narrate: a few sentences may be prepared again here." : "",
+    extras && extras.narrationVersion !== NARRATION_VERSION ? "Made with another version of Narrate: a few sentences may be prepared again here." : "",
   ].filter(Boolean);
   logDiag("import", undefined, { clips: p.clips, bytes: p.bytes, voice: p.voice, replaced: had, pronunciations: added });
   toast.success(`“${book.title}” is ready to listen offline`, {

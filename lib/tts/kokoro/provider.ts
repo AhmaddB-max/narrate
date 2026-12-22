@@ -1,6 +1,8 @@
 "use client";
 
 import { sharedAudio, unlockAudio } from "../audio-element";
+import { splitSentences } from "@/lib/text/sentences";
+import { BookSpeech, type PlanSegment } from "../speech-plan";
 import type {
   ContinuousCallbacks,
   ContinuousHandle,
@@ -11,24 +13,34 @@ import type {
   TTSProvider,
   Voice,
 } from "../types";
-import { clipKey } from "./clip-cache";
 import { ContinuousSession } from "./continuous";
-import { PRIORITY, synthesize } from "./engine";
 import { DEFAULT_KOKORO_VOICE, KOKORO_VOICES } from "./voices";
+
+/** Any text (a word, an explanation) as sentences and paragraphs, the way a book is read. */
+function segmentsOf(text: string): PlanSegment[] {
+  return text
+    .split(/\n+/)
+    .map((p) => p.trim())
+    .filter(Boolean)
+    .flatMap((p, b) => {
+      const sentences = splitSentences(p);
+      return (sentences.length ? sentences : [p]).map((s, k, all) => ({ text: s, blockId: `p${b}`, isHeading: false, endsBlock: k === all.length - 1 }));
+    });
+}
 
 /**
  * "Natural narrator": the Kokoro model running on this device.
- * Each sentence is generated once, stored, and replayed from storage forever
- * after, offline, at any speed (speed is applied at playback, pitch-preserved).
+ * A book is generated once, passage by passage, stored, and replayed from storage
+ * forever after, offline, at any speed (applied at playback, pitch-preserved).
  *
- * Book narration uses continuous playback (./continuous.ts); `speak` is for
- * one-off texts such as explanations and voice previews.
+ * Everything goes through continuous playback (./continuous.ts), one-off texts
+ * such as explanations and voice samples too; those aren't stored.
  */
 export class KokoroProvider implements TTSProvider {
   readonly id = "kokoro" as const;
   readonly label = "Natural narrator";
-  readonly wordTiming = "estimated" as const;
-  readonly prefetchDepth = 6;
+  readonly wordTiming = "native" as const;
+  readonly ownPhonemes = true;
   private bookId = "misc";
 
   setBook(bookId: string) {
@@ -55,89 +67,50 @@ export class KokoroProvider implements TTSProvider {
     }));
   }
 
-  prefetch(texts: string[], options: SpeakOptions) {
-    const voice = options.voiceId || DEFAULT_KOKORO_VOICE;
-    texts.forEach((t, i) => {
-      void synthesize(clipKey(this.bookId, voice, t), t, voice, i === 0 ? PRIORITY.now : PRIORITY.soon).catch(() => {});
-    });
-  }
-
+  /** `source.book` knows its voice; `options.voiceId` isn't used here. */
   playContinuous(source: ContinuousSource, start: number, options: SpeakOptions, callbacks: ContinuousCallbacks): ContinuousHandle {
-    return new ContinuousSession(this.bookId, options.voiceId || DEFAULT_KOKORO_VOICE, source, start, { ...options }, callbacks);
+    return new ContinuousSession({ bookId: this.bookId, voice: source.book.voice, store: true }, source, start, { ...options }, callbacks);
   }
 
   speak(text: string, options: SpeakOptions, cb: SpeakCallbacks): SpeechHandle {
-    let stopped = false;
-    let url: string | null = null;
-    const audio = sharedAudio();
     const voice = options.voiceId || DEFAULT_KOKORO_VOICE;
-    audio.pause();
-
-    const wordStarts: number[] = [];
-    text.replace(/\S+/g, (m, offset: number) => {
-      wordStarts.push(offset);
-      return m;
+    const segments = segmentsOf(text);
+    const source: ContinuousSource = { count: segments.length, book: new BookSpeech(segments, { voice, overrides: options.overrides }), text: (i) => segments[i]?.text ?? "" };
+    let done = false;
+    let started = false;
+    const finish = (then?: () => void) => {
+      if (done) return;
+      done = true;
+      then?.();
+    };
+    const session: ContinuousHandle = new ContinuousSession({ bookId: "aside", voice, store: false }, source, 0, { ...options }, {
+      onPlaying: () => {
+        if (!started && !done) cb.onStart?.();
+        started = true;
+      },
+      onWaiting: () => {},
+      onSegment: () => {},
+      onBoundary: () => {},
+      onWordClear: () => {},
+      // Not from inside the constructor (a text with nothing to say ends at once).
+      onEnd: () => queueMicrotask(() => finish(cb.onEnd)),
+      onError: (err) => queueMicrotask(() => finish(() => {
+        session.stop();
+        cb.onError?.(err);
+      })),
+      // Another app took the sound: a sample or explanation simply ends there.
+      onExternalPause: () => queueMicrotask(() => finish(() => {
+        session.stop();
+        cb.onEnd?.();
+      })),
     });
-    const onTime = () => {
-      if (stopped || !audio.duration || !Number.isFinite(audio.duration)) return;
-      const approx = (audio.currentTime / audio.duration) * text.length;
-      let idx = 0;
-      for (let i = 0; i < wordStarts.length; i++) if (wordStarts[i] <= approx) idx = i;
-      const start = wordStarts[idx] ?? 0;
-      const end = (wordStarts[idx + 1] ?? text.length) - 1;
-      cb.onBoundary?.(start, Math.max(1, end - start));
-    };
-    const cleanup = () => {
-      audio.removeEventListener("timeupdate", onTime);
-      audio.removeEventListener("ended", onEnded);
-      audio.removeEventListener("error", onError);
-      if (url) URL.revokeObjectURL(url);
-      url = null;
-    };
-    const onEnded = () => {
-      cleanup();
-      if (!stopped) cb.onEnd?.();
-    };
-    const onError = () => {
-      cleanup();
-      if (!stopped) cb.onError?.(new Error("This sentence's audio couldn't be played."));
-    };
-
-    synthesize(clipKey(this.bookId, voice, text), text, voice, PRIORITY.now)
-      .then(async (blob) => {
-        if (stopped) return;
-        url = URL.createObjectURL(blob);
-        audio.src = url;
-        audio.preservesPitch = true;
-        audio.playbackRate = options.rate;
-        audio.volume = options.volume;
-        audio.addEventListener("timeupdate", onTime);
-        audio.addEventListener("ended", onEnded);
-        audio.addEventListener("error", onError);
-        await audio.play();
-        if (!stopped) cb.onStart?.();
-      })
-      .catch((err: unknown) => {
-        cleanup();
-        if (stopped) return;
-        const e = err instanceof Error ? err : new Error(String(err));
-        cb.onError?.(e.name === "NotAllowedError" ? new Error("The browser blocked audio. Press play again.") : e);
-      });
-
     return {
       stop: () => {
-        stopped = true;
-        audio.pause();
-        cleanup();
+        done = true;
+        session.stop();
       },
-      setRate: (rate) => {
-        audio.playbackRate = rate;
-        return true;
-      },
-      setVolume: (v) => {
-        audio.volume = v;
-        return true;
-      },
+      setRate: (rate) => session.setRate?.(rate) ?? false,
+      setVolume: (v) => session.setVolume?.(v) ?? false,
     };
   }
 

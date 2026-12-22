@@ -3,12 +3,14 @@ import FluidAudio
 import Foundation
 
 /// The natural narrator: Kokoro-82M split into Core ML stages that run on the
-/// iPhone's Neural Engine, through FluidAudio's `KokoroAneManager` (its own
-/// English text frontend: number/date normalization, lexicon, neural fallback).
+/// iPhone's Neural Engine, through FluidAudio's `KokoroAneManager`. It is given sounds
+/// (phonemes), made by the page (lib/text/speech), so FluidAudio's own way of turning
+/// English into sounds is neither downloaded nor loaded.
 ///
 /// First use downloads the model (about 150 MB, plus the curated voices) into
 /// Application Support/Narrate/Models; after that it loads from there with no
-/// connection. Audio is always generated at 1× speed; playback applies the speed.
+/// connection. Audio is made at the voice's own reading pace; playback applies the
+/// listener's speed.
 actor VoiceModel {
     enum Status: String {
         case idle, downloading, warming, ready, error
@@ -63,6 +65,33 @@ actor VoiceModel {
         "af_heart", "af_bella", "af_nicole", "bf_emma", "am_michael", "am_fenrir", "am_puck", "bm_george", "bm_fable",
     ]
     static let defaultVoice = "af_heart"
+
+    /// "Heart, livelier" and the like: one voice's sound with part of another's melody, written
+    /// `af_heart^af_jessica*0.35` (lib/tts/kokoro/voices.ts). A voice pack has 256 numbers per
+    /// row, the first 128 for how the voice sounds and the rest for how it moves
+    /// (KokoroAneConstants.voicePackCols); only the second half is mixed.
+    struct Blend: Equatable {
+        let base: String
+        let melody: String
+        let share: Float
+        /// Name of its voice pack file: FluidAudio keeps only letters, digits and "_".
+        var packName: String { "narrate_\(base)_\(melody)_\(Int((share * 100).rounded()))" }
+    }
+
+    static let blends: [String] = ["af_heart^af_jessica*0.35"]
+
+    static func blend(_ id: String) -> Blend? {
+        guard blends.contains(id) else { return nil }
+        let halves = id.split(separator: "^")
+        guard halves.count == 2 else { return nil }
+        let mix = halves[1].split(separator: "*")
+        guard mix.count == 2, let share = Float(mix[1]) else { return nil }
+        return Blend(base: String(halves[0]), melody: String(mix[0]), share: share)
+    }
+
+    /// Can this app speak with this voice?
+    static func isKnown(_ id: String) -> Bool { voices.contains(id) || blends.contains(id) }
+
     private static let downloadedKey = "narrate.modelDownloaded"
     static let sampleRate = 24_000
 
@@ -90,19 +119,16 @@ actor VoiceModel {
     private var preparing: Task<Void, Error>?
     private var generation = 0
     private var observer: (@Sendable (Info) -> Void)?
-    /// Narrate's pronunciation dictionary (word → Misaki phonemes), installed as FluidAudio's
-    /// English custom lexicon. Sent by the page (lib/text/pronounce) and kept here so it applies
-    /// from launch, before the page is awake.
-    private var lexicon: [String: String] = [:]
-    private static let lexiconKey = "narrate.lexicon"
+    /// The Core ML files' folder, once known (the voice packs are next to them).
+    private var modelFolder: URL?
     private var loads = 0
 
-    /// One generated sentence: its samples, and when each phoneme is spoken.
-    struct Synthesized: Sendable {
-        let samples: [Float]
-        /// JSON, the format of lib/tts/timing.ts `ClipTiming`: per model pass, the token ids and
-        /// Kokoro's predicted frame durations, placed in `samples` (nil if the model gave none).
-        let timing: Data?
+    /// A spoken passage: one clip per sentence, in order.
+    struct Spoken: Sendable {
+        /// Nil for a sentence the voice couldn't say (only when they were spoken one by one).
+        let clips: [SentenceClip?]
+        /// Why the sentences were spoken one by one, if they were.
+        let apart: String?
     }
 
     init() {
@@ -112,17 +138,10 @@ actor VoiceModel {
         directory = base.appendingPathComponent("Narrate/Models", isDirectory: true)
         try? FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
         ClipStore.excludeFromBackup(directory)
-        lexicon = (UserDefaults.standard.dictionary(forKey: Self.lexiconKey) as? [String: String]) ?? [:]
-    }
-
-    /// Install (and remember) the pronunciation dictionary. Unchanged entries cost nothing.
-    func setLexicon(_ entries: [String: String]) async {
-        guard entries != lexicon else { return }
-        lexicon = entries
-        UserDefaults.standard.set(entries, forKey: Self.lexiconKey)
-        await manager?.setEnglishCustomLexicon(entries)
-        await backgroundManager?.setEnglishCustomLexicon(entries)
-        NativeLog.shared.log("lexicon", nil, ["entries": entries.count])
+        // Left by versions that let FluidAudio read the text: its dictionary and word guesser
+        // (never opened again), and Narrate's word list for it.
+        UserDefaults.standard.removeObject(forKey: "narrate.lexicon")
+        try? FileManager.default.removeItem(at: directory.appendingPathComponent("kokoro", isDirectory: true))
     }
 
     func setObserver(_ observer: @escaping @Sendable (Info) -> Void) {
@@ -173,7 +192,7 @@ actor VoiceModel {
         NativeLog.shared.log("model-load", nil, ["routing": routing.rawValue, "os": ProcessInfo.processInfo.operatingSystemVersionString])
 
         // 1. The Core ML stages (the big download). Skipped when already on disk.
-        try await KokoroAneResourceDownloader.ensureModels(
+        let folder = try await KokoroAneResourceDownloader.ensureModels(
             variant: .english,
             directory: directory,
             progressHandler: { [weak self] p in
@@ -183,8 +202,9 @@ actor VoiceModel {
         guard gen == generation else { throw CancellationError() }
         if status == .downloading { progress = 1 }
 
-        // 2. Load and compile for this device (slow the very first time), plus the
-        //    English text frontend and every voice Narrate offers (small downloads).
+        // 2. Load and compile for this device (slow the very first time), plus every
+        //    voice Narrate offers (small downloads).
+        modelFolder = folder
         status = .warming
         progress = 1
         publish()
@@ -192,32 +212,51 @@ actor VoiceModel {
         NativeLog.shared.log(
             "routing-units", Self.describeUnits(units),
             ["routing": routing.rawValue, "graphicsChip": Self.usesGraphicsChip(units)])
-        let m = KokoroAneManager(
-            variant: .english, defaultVoice: Self.defaultVoice, directory: directory, computeUnits: units)
-        try await m.initialize(preloadVoices: Set(Self.voices))
+        let m = try await makeManager(units)
         loads += 1
-        let appliedLexicon = lexicon
-        if !appliedLexicon.isEmpty { await m.setEnglishCustomLexicon(appliedLexicon) }
-        // Warm up so the first real sentence isn't slowed by first-run compilation.
-        _ = try? await m.synthesizeDetailed(text: "Ready.", voice: Self.defaultVoice, speed: 1.0)
-        // FluidAudio downloads Misaki's dictionary separately and, if that fails, quietly guesses
-        // every word with its small neural model instead. Check a common word so it shows in
-        // diagnostics ("country" must come out as kˈʌntɹi).
-        if let probe = try? await m.phonemes(for: "country countries live") {
-            let ok = probe.hasPrefix("kˈʌntɹi ")
-            NativeLog.shared.log("g2p-probe", probe, ["dictionary": ok ? "loaded" : "missing (words are being guessed)"])
-        }
+        // Warm up so the first real passage isn't slowed by first-run compilation.
+        _ = try? await m.synthesizeFromPhonemesDetailed(Self.easyWord, voice: Self.defaultVoice, speed: 1.0)
         guard gen == generation else {
             await m.cleanup()
             throw CancellationError()
         }
         manager = m
-        // The dictionary may have arrived while the model was loading.
-        if lexicon != appliedLexicon { await m.setEnglishCustomLexicon(lexicon) }
         status = .ready
         UserDefaults.standard.set(true, forKey: Self.downloadedKey)
         publish()
         NativeLog.shared.log("model-ready", nil, ["ms": Int(Date().timeIntervalSince(started) * 1000), "routing": routing.rawValue])
+    }
+
+    /// FluidAudio's Kokoro with the model and all voices in memory. Its own `initialize()` isn't
+    /// called: for English that also downloads and loads its dictionary and word guesser, which
+    /// aren't needed when it is given phonemes. This does the rest of what it does.
+    private func makeManager(_ units: KokoroAneComputeUnits) async throws -> KokoroAneManager {
+        let store = KokoroAneModelStore(directory: directory, computeUnits: units, variant: .english)
+        try await store.loadIfNeeded()
+        for voice in Self.voices { _ = try await store.voicePack(voice) }
+        for id in Self.blends {
+            do {
+                try await makePack(for: id)
+            } catch {
+                // Tried again when it's used.
+                NativeLog.shared.log("voice-blend-failed", Self.describe(error), ["voice": id])
+            }
+        }
+        return KokoroAneManager(
+            variant: .english, defaultVoice: Self.defaultVoice, directory: directory, computeUnits: units, modelStore: store)
+    }
+
+    /// Write a blended voice's pack next to the others (once), where FluidAudio finds it by name.
+    private func makePack(for id: String) async throws {
+        guard let blend = Self.blend(id), let folder = modelFolder else { return }
+        let url = folder.appendingPathComponent(blend.packName + ".bin")
+        if FileManager.default.fileExists(atPath: url.path) { return }
+        let base = try KokoroAneVoicePack.load(from: try await KokoroAneResourceDownloader.ensureVoicePack(blend.base, repoDirectory: folder))
+        let melody = try KokoroAneVoicePack.load(from: try await KokoroAneResourceDownloader.ensureVoicePack(blend.melody, repoDirectory: folder))
+        let mixed = VoiceBlend.mix(
+            base.storage, with: melody.storage, share: blend.share, columns: KokoroAneConstants.voicePackCols)
+        try KokoroAneVoicePack(storage: mixed).binaryData.write(to: url, options: .atomic)
+        NativeLog.shared.log("voice-blend", id)
     }
 
     private func downloadProgress(_ fraction: Double) {
@@ -248,10 +287,10 @@ actor VoiceModel {
         NativeLog.shared.log("model-routing", newValue.rawValue)
     }
 
-    /// One sentence → 24 kHz mono samples at 1× speed, silence trimmed, with its word timing
-    /// data. Very long sentences are spoken in a few pieces joined with a short breath.
+    /// Speak a passage in one go and cut it into its sentences. When that can't be done (the
+    /// model's timings don't fit the text) or with `apart`, its sentences are spoken one by one.
     /// `processorOnly` uses the background copy of the model (CPU only).
-    func synthesize(text: String, voice: String, processorOnly: Bool = false) async throws -> Synthesized {
+    func speak(_ passage: Passage, voice: String, processorOnly: Bool = false, apart: Bool = false) async throws -> Spoken {
         if !isReady { try await prepare() }
         let m: KokoroAneManager
         if processorOnly && routing != .processor {
@@ -260,59 +299,91 @@ actor VoiceModel {
             guard let main = manager else { throw NarrateError.message("The narrator voice isn't loaded.") }
             m = main
         }
-        let started = Date()
-        var out: [Float] = []
-        var parts: [[String: Any]] = []
-        let breath = [Float](repeating: 0, count: Self.sampleRate * 12 / 100)
-        for piece in TextTools.pieces(text) {
-            try Task.checkCancellation()
-            let result = try await m.synthesizeDetailed(text: piece, voice: voice, speed: 1.0)
-            guard let range = TextTools.speechRange(result.samples, sampleRate: result.sampleRate) else { continue }
-            var samples = Array(result.samples[range])
-            let ratio = Double(Self.sampleRate) / Double(max(1, result.sampleRate))
-            if result.sampleRate != Self.sampleRate {
-                samples = Self.resample(samples, from: result.sampleRate, to: Self.sampleRate)
-            }
-            if samples.isEmpty { continue }
-            if !out.isEmpty { out.append(contentsOf: breath) }
-            // Kokoro's duration predictor: frames per token (25 ms each at 24 kHz). Where this
-            // pass's first frame lands in the finished clip = where its samples start, minus
-            // what trimming cut off the front.
-            let frames = result.predictedDurations.reduce(0) { $0 + Int($1) }
-            if frames > 0, result.inputIds.count == result.predictedDurations.count {
-                parts.append([
-                    "at": out.count - Int((Double(range.lowerBound) * ratio).rounded()),
-                    "spf": Double(result.samples.count) * ratio / Double(frames),
-                    "ids": result.inputIds.map { Int($0) },
-                    "dur": result.predictedDurations.map { Int($0) },
-                ])
-            }
-            out.append(contentsOf: samples)
+        var name = voice
+        if let blend = Self.blend(voice) {
+            try await makePack(for: voice)
+            name = blend.packName
         }
+        var why = "it failed twice in one go"
+        if !apart {
+            let result = try await run(m, passage, voice: name)
+            if let clips = Passages.split(passage, samples: result.samples, sampleRate: result.sampleRate, ids: result.ids, durations: result.durations) {
+                return Spoken(clips: clips, apart: nil)
+            }
+            if passage.sentences.count == 1 { return Spoken(clips: [try Self.whole(passage, result)], apart: nil) }
+            why = "the timings don't fit the text (\(result.ids.count) ids, \(result.durations.count) durations, \(passage.tokens) sounds)"
+        }
+        var clips: [SentenceClip?] = []
+        var lastFailure: Error?
+        for n in passage.sentences.indices {
+            try Task.checkCancellation()
+            let one = passage.cut(n..<(n + 1))
+            do {
+                let result = try await run(m, one, voice: name)
+                let cut = Passages.split(one, samples: result.samples, sampleRate: result.sampleRate, ids: result.ids, durations: result.durations)
+                clips.append(try cut?.first ?? Self.whole(one, result))
+            } catch is CancellationError {
+                throw CancellationError()
+            } catch {
+                lastFailure = error
+                clips.append(nil)
+            }
+        }
+        if let lastFailure, clips.allSatisfy({ $0 == nil }) { throw lastFailure }
+        return Spoken(clips: clips, apart: why)
+    }
+
+    /// Does the voice still work at all?
+    func canSpeak() async -> Bool {
+        guard let m = manager else { return false }
+        let r = try? await m.synthesizeFromPhonemesDetailed(Self.easyWord, voice: Self.defaultVoice, speed: 1.0)
+        return r.map { Passages.isUsable($0.samples) } ?? false
+    }
+
+    /// "Ready."
+    private static let easyWord = "ɹˈɛdi."
+
+    private struct Pass {
+        let samples: [Float]
+        let sampleRate: Int
+        let ids: [Int]
+        let durations: [Int]
+    }
+
+    /// One pass of the model.
+    private func run(_ m: KokoroAneManager, _ passage: Passage, voice: String) async throws -> Pass {
+        try Task.checkCancellation()
+        let started = Date()
+        let result = try await m.synthesizeFromPhonemesDetailed(passage.phonemes, voice: voice, speed: Float(passage.speed))
+        guard result.sampleRate == Self.sampleRate else { throw NarrateError.message("The narrator voice gave audio at \(result.sampleRate) Hz.") }
+        guard Passages.isUsable(result.samples) else { throw NarrateError.message("The narrator voice gave no usable sound.") }
         let workMs = Date().timeIntervalSince(started) * 1000
-        let audioMs = Double(out.count) / Double(Self.sampleRate) * 1000
-        NativeLog.shared.synth(ms: workMs, audioMs: audioMs, chars: text.count)
+        let audioMs = Double(result.samples.count) / Double(Self.sampleRate) * 1000
+        NativeLog.shared.synth(ms: workMs, audioMs: audioMs, chars: passage.tokens)
         if workMs > 1, audioMs > 0 {
             let s = audioMs / workMs
             speed = speed.map { $0 * 0.8 + s * 0.2 } ?? s
         }
-        var timing: Data?
-        if !parts.isEmpty {
-            let json: [String: Any] = ["v": 1, "sr": Self.sampleRate, "parts": parts]
-            timing = try? JSONSerialization.data(withJSONObject: json)
-        }
-        return Synthesized(samples: out, timing: timing)
+        return Pass(
+            samples: result.samples, sampleRate: result.sampleRate, ids: result.inputIds.map { Int($0) },
+            durations: result.predictedDurations.map { Int($0) })
+    }
+
+    /// A single sentence needs no cutting, only its edges found: its word times are then estimated.
+    private static func whole(_ passage: Passage, _ r: Pass) throws -> SentenceClip {
+        let ids = [0] + Phonemes.encode(passage.phonemes) + [0]
+        let clips = Passages.split(passage, samples: r.samples, sampleRate: r.sampleRate, ids: ids, durations: ids.map { _ in 1 })
+        guard var clip = clips?.first else { throw NarrateError.message("The sentence has nothing to say.") }
+        clip.timingParts = []
+        return clip
     }
 
     private func loadBackgroundManager() async throws -> KokoroAneManager {
         if let m = backgroundManager { return m }
         let started = Date()
-        let m = KokoroAneManager(
-            variant: .english, defaultVoice: Self.defaultVoice, directory: directory, computeUnits: .cpuOnly)
         // Everything is on disk already: this only loads.
-        try await m.initialize(preloadVoices: Set(Self.voices))
+        let m = try await makeManager(.cpuOnly)
         loads += 1
-        if !lexicon.isEmpty { await m.setEnglishCustomLexicon(lexicon) }
         backgroundManager = m
         NativeLog.shared.log("model-background-ready", nil, ["ms": Int(Date().timeIntervalSince(started) * 1000)])
         return m
@@ -323,23 +394,6 @@ actor VoiceModel {
         guard let m = backgroundManager else { return }
         backgroundManager = nil
         await m.cleanup()
-    }
-
-    /// Linear resampling; only a safety net (the model produces 24 kHz).
-    private static func resample(_ input: [Float], from: Int, to: Int) -> [Float] {
-        guard from > 0, to > 0, from != to, input.count > 1 else { return input }
-        let ratio = Double(from) / Double(to)
-        let count = Int(Double(input.count) / ratio)
-        var out = [Float](repeating: 0, count: count)
-        for i in 0..<count {
-            let x = Double(i) * ratio
-            let j = Int(x)
-            let f = Float(x - Double(j))
-            let a = input[min(j, input.count - 1)]
-            let b = input[min(j + 1, input.count - 1)]
-            out[i] = a + (b - a) * f
-        }
-        return out
     }
 
     static func describe(_ error: Error) -> String {

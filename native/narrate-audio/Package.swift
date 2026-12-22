@@ -15,7 +15,7 @@ let package = Package(
     dependencies: [
         // Same version as @capacitor/ios in the app's package.json.
         .package(url: "https://github.com/ionic-team/capacitor-swift-pm.git", exact: "8.6.3"),
-        // Kokoro-82M on the Neural Engine, with its own English text frontend and model downloader.
+        // Kokoro-82M on the Neural Engine, and its model downloader (the page works out the pronunciation).
         .package(url: "https://github.com/FluidInference/FluidAudio.git", exact: "0.18.5")
     ],
     targets: [

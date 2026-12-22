@@ -54,6 +54,19 @@ const nativeVoicePlugin: Plugin = {
   },
 };
 
+/**
+ * The offline app doesn't download the British dictionary until a British voice is chosen
+ * (lib/platform/keep-dictionary.ts). This tells the page what the file is called.
+ */
+const dictionaryList: Plugin = {
+  name: "narrate-dictionary-list",
+  generateBundle(_, bundle) {
+    const gb = Object.values(bundle).find((f) => f.type === "chunk" && f.name === "lexicon-gb");
+    if (!gb) this.error("dictionary-list: no lexicon-gb chunk; the offline app couldn't keep British voices");
+    this.emitFile({ type: "asset", fileName: "dictionaries.json", source: JSON.stringify({ gb: gb.fileName }) });
+  },
+};
+
 const appleTags: Plugin = {
   name: "narrate-apple-tags",
   transformIndexHtml: (html) =>
@@ -82,6 +95,7 @@ export default defineConfig({
     ...(pwa
       ? [
           appleTags,
+          dictionaryList,
           VitePWA({
             registerType: "autoUpdate",
             injectRegister: "script-defer",
@@ -102,12 +116,19 @@ export default defineConfig({
             },
             workbox: {
               // Every file the app needs, stored on install so it opens with no connection.
-              globPatterns: ["**/*.{js,css,html,svg,png,woff2,gz,wasm,pfb,ttf}"],
+              globPatterns: ["**/*.{js,css,html,svg,png,woff2,gz,wasm,pfb,ttf}", "dictionaries.json"],
+              // …except the British dictionary, kept once a British voice is chosen (see runtimeCaching below).
+              globIgnores: ["**/node_modules/**/*", "**/lexicon-gb-*.js"],
               maximumFileSizeToCacheInBytes: 25 * 1024 * 1024,
               navigateFallback: "index.html",
               // The voice engine's WebAssembly runtime and the OCR engine come from a CDN on first use;
               // keep them forever after. (The voice model itself is stored by its own loader.)
               runtimeCaching: [
+                {
+                  urlPattern: /\/assets\/lexicon-gb-[\w-]+\.js$/,
+                  handler: "CacheFirst",
+                  options: { cacheName: "narrate-dictionaries", matchOptions: { ignoreVary: true }, cacheableResponse: { statuses: [200] } },
+                },
                 {
                   urlPattern: /^https:\/\/cdn\.jsdelivr\.net\/.*/,
                   handler: "CacheFirst",

@@ -3,13 +3,15 @@
 import { logDiag } from "@/lib/diagnostics";
 import { isAppleMobile } from "@/lib/platform/webkit";
 import { sharedAudio } from "../audio-element";
-import type { ContinuousCallbacks, ContinuousHandle, ContinuousHealth, ContinuousSource, SpeakOptions } from "../types";
 import { noteBurst, registerEnergyProbe, setListening } from "../energy";
+import { clipKeyOf, gapMs, PAUSE_MS, type Passage } from "../passages";
 import { bufferTargets, Hysteresis, type BufferTargets } from "../power-policy";
-import { estimateWords, nextWordChange, wordAt, wordTimes, type ClipTiming, type WordTime } from "../timing";
-import { clipKey, deleteClip, getTiming } from "./clip-cache";
-import { currentStrain, PRIORITY, promote, synthesize } from "./engine";
-import { parseMp3, silence, type Mp3Clip } from "./mp3";
+import { tokenTimes, type BookSpeech, type ClipRef } from "../speech-plan";
+import { estimateWords, nextWordChange, wordAt, wordTimes, type ClipTiming, type SpeechWord, type WordTime } from "../timing";
+import type { ContinuousCallbacks, ContinuousHandle, ContinuousHealth, ContinuousSource, SpeakOptions } from "../types";
+import { clipKey, clipsListed, deleteClip, getClip, getTiming, isStored, knownClips } from "./clip-cache";
+import { currentStrain, hurry, isBeingMade, makePassage, passageKey, PRIORITY, release } from "./engine";
+import { MP3_DELAY_SAMPLES, parseMp3, silence, type Mp3Clip } from "./mp3";
 
 /**
  * Continuous playback for the on-device narrator.
@@ -20,6 +22,14 @@ import { parseMp3, silence, type Mp3Clip } from "./mp3";
  * their pauses as real silence) into one "chunk" of audio that plays by
  * itself for a minute or more; the next chunk is started from the audio
  * element's own `ended` event, synchronously, from clips already in memory.
+ *
+ * Audio is made a passage at a time (a few sentences spoken in one go, see
+ * ../passages.ts), and each passage gives one clip per sentence. Starting at a
+ * sentence whose passage isn't there yet would mean waiting for up to 15
+ * seconds of audio to be made, so a short "starter" passage is made first,
+ * then the rest of that passage, and from the next passage on the book's
+ * regular plan applies. Starters are kept in memory only: they depend on where
+ * you happened to start, the regular plan doesn't.
  *
  * Read-ahead is measured in listening time and works in bursts (see
  * ../power-policy.ts): fill up to about four minutes ahead of the playhead,
@@ -34,12 +44,15 @@ import { parseMp3, silence, type Mp3Clip } from "./mp3";
 
 /** Longest chunk while the page is visible / hidden (seconds of audio). */
 const CHUNK_SECS = { visible: 90, hidden: 900 } as const;
-/** Sentences being fetched or generated at once for read-ahead. */
-const MAX_OUTSTANDING = 3;
-/** Rough speaking rate for planning sentences not generated yet. */
-const CHARS_PER_SEC = 14;
-/** MP3 encoder + decoder delay before a clip's first sample (lamejs, 24 kHz): 1105 samples. */
-const MP3_DELAY_S = 1105 / 24000;
+/** Passages asked of the voice at once for read-ahead (one being made, one waiting), and stored clips being read. */
+const MAX_MAKING = 2;
+const MAX_READING = 8;
+/** With less than this ready (seconds), the next passage is urgent. */
+const URGENT_SECS = 20;
+/** Near-silence at a clip's edges when it isn't known (seconds). */
+const EDGE_S = { lead: 0.04, tail: 0.3 } as const;
+/** The last word stays lit this long after its sound ends (seconds). */
+const WORD_LINGER_S = 0.12;
 /** Format of the narrator's clips (MPEG-2 Layer III, 64 kbps, 24 kHz, mono): used for the placeholder silence. */
 const KOKORO_HEADER = new Uint8Array([0xff, 0xf3, 0x84, 0xc4]);
 
@@ -79,35 +92,58 @@ class ClipMemory {
 
 // About 50 minutes of narration at 64 kbps.
 const memory = new ClipMemory(24 * 1024 * 1024);
-const loading = new Map<string, Promise<TimedClip>>();
 
-async function fetchClip(key: string, text: string, voice: string, priority: number, retry = true): Promise<TimedClip> {
-  const blob = await synthesize(key, text, voice, priority);
-  const clip = parseMp3(new Uint8Array(await blob.arrayBuffer()));
-  if (clip) return { ...clip, timing: await getTiming(key) };
-  logDiag("error", "A stored sentence was damaged; making it again", { chars: text.length });
-  await deleteClip(key);
-  if (!retry) throw new Error("This sentence's audio couldn't be read.");
-  return fetchClip(key, text, voice, priority, false);
+/** Silence the MP3 format adds between this clip's sound and the next clip's: its delay plus its padding (seconds). */
+function overhead(clip: TimedClip): number {
+  const length = clip.timing?.length;
+  return length ? Math.max(0, clip.seconds - length / clip.sampleRate) : MP3_DELAY_SAMPLES / clip.sampleRate;
 }
 
-/** Get a sentence's clip into memory (from storage, or generated). */
-export function loadClip(key: string, text: string, voice: string, priority: number): Promise<TimedClip> {
-  const hit = memory.get(key);
-  if (hit) return Promise.resolve(hit);
-  const existing = loading.get(key);
-  if (existing) {
-    promote(key, priority);
-    return existing;
+/** A clip's quiet edges, as `gapMs` wants them. */
+function edges(clip: TimedClip): { lead: number; tail: number; timing: ClipTiming } {
+  const sr = clip.sampleRate;
+  return { lead: clip.timing?.lead ?? EDGE_S.lead * sr, tail: clip.timing?.tail ?? EDGE_S.tail * sr, timing: clip.timing ?? { v: 1, sr, parts: [] } };
+}
+
+/** Silence to put between two clips so the pause heard is at least `pauseMs`; 0 when what's there is enough. */
+function gapBetween(pauseMs: number, before: TimedClip, after: TimedClip | null): number {
+  const ms = gapMs(pauseMs, edges(before), after && edges(after), overhead(before) * 1000);
+  return ms >= 12 ? ms : 0; // silence comes in steps of 24 ms
+}
+
+/** Where a sentence's audio is kept: which book (for storage) and voice, and whether it's stored at all. */
+interface Shelf {
+  bookId: string;
+  voice: string;
+  store: boolean;
+}
+
+/** Read a stored clip into memory; false if it isn't there or is damaged (then it's forgotten, to be made again). */
+async function readClip(key: string): Promise<boolean> {
+  const blob = await getClip(key);
+  const clip = blob && parseMp3(new Uint8Array(await blob.arrayBuffer()));
+  if (clip) {
+    memory.set(key, { ...clip, timing: await getTiming(key) });
+    return true;
   }
-  const p = fetchClip(key, text, voice, priority).then((clip) => {
-    memory.set(key, clip);
-    return clip;
-  });
-  loading.set(key, p);
-  p.finally(() => loading.delete(key)).catch(() => {});
-  return p;
+  if (blob) logDiag("error", "A stored sentence was damaged; making it again");
+  await deleteClip(key);
+  return false;
 }
+
+/** Have a passage spoken and put its clips into memory. */
+async function makeClips(shelf: Shelf, passage: Passage, priority: number, owner: string): Promise<void> {
+  const made = await makePassage({ bookId: shelf.bookId, voice: shelf.voice, passage, store: shelf.store && !passage.starter, priority, owner });
+  for (const m of made) {
+    const clip = parseMp3(new Uint8Array(await m.blob.arrayBuffer()));
+    if (!clip) throw new Error("This sentence's audio couldn't be read.");
+    memory.set(m.key, { ...clip, timing: m.timing });
+  }
+}
+
+/** Starter clips made for each book, by sentence and part, so skipping about after a jump finds them again. */
+const startersOf = new WeakMap<BookSpeech, Map<number, Map<number, ClipRef>>>();
+let sessions = 0;
 
 /** The session that's playing now, if any (background saving checks it before using the voice). */
 let active: ContinuousSession | null = null;
@@ -134,12 +170,13 @@ function bridge(): string {
 
 interface Entry {
   index: number;
-  /** Seconds into the chunk where the sentence starts / its speech ends / its pause ends. */
+  /** Seconds into the chunk where the sentence starts / its speech ends / the next one starts. */
   start: number;
   end: number;
   next: number;
+  /** Null when a part has none. */
   timing: ClipTiming | null;
-  /** Each word's time in the clip (filled in when the sentence is first heard). */
+  /** Each word's time from `start` (filled in when the sentence is first heard). */
   words: WordTime[] | null;
 }
 
@@ -174,17 +211,25 @@ export class ContinuousSession implements ContinuousHandle {
   private readonly hyst = new Hysteresis();
   private ignorePauseUntil = 0;
   private errors = 0;
-  private readonly outstanding = new Set<number>();
-  private readonly keys = new Map<number, string>();
+  private readonly owner = `player:${++sessions}`;
+  /** Work asked for and not back yet, by clip (stored) or passage (to be made). */
+  private readonly outstanding = new Map<string, "reading" | "making">();
+  /** Sections whose text is being prepared, by their first sentence. */
+  private readonly preparing = new Set<number>();
+  /** How this session starts has been decided (a starter passage, or the regular plan at once). */
+  private chosen = false;
+  /** Starter passages this session needs, by their key. */
+  private readonly starters = new Set<string>();
+  private readonly book: BookSpeech;
 
   constructor(
-    private readonly bookId: string,
-    private readonly voice: string,
+    private readonly shelf: Shelf,
     private readonly src: ContinuousSource,
     start: number,
     private readonly opts: SpeakOptions,
     private readonly cb: ContinuousCallbacks,
   ) {
+    this.book = src.book;
     this.cursor = this.current = start;
     const a = this.audio;
     a.addEventListener("timeupdate", this.onTime);
@@ -216,6 +261,7 @@ export class ContinuousSession implements ContinuousHandle {
 
   private detach() {
     if (active === this) active = null;
+    release(this.owner);
     const a = this.audio;
     a.removeEventListener("timeupdate", this.onTime);
     a.removeEventListener("ended", this.onEnded);
@@ -241,7 +287,9 @@ export class ContinuousSession implements ContinuousHandle {
   }
 
   health(): ContinuousHealth {
-    return { mode: this.mode, segment: this.current, progressAt: this.progressAt, modeSince: this.modeSince };
+    const waitingFor = this.mode === "waiting" ? (this.partsOf(this.cursor) ?? []).filter((r) => !this.clip(r)) : [];
+    const pendingSeconds = waitingFor.reduce((t, r) => t + r.passage.seconds, 0);
+    return { mode: this.mode, segment: this.current, progressAt: this.progressAt, modeSince: this.modeSince, pendingSeconds };
   }
 
   sync() {
@@ -266,7 +314,8 @@ export class ContinuousSession implements ContinuousHandle {
     }
     if (this.mode === "waiting") {
       if (a.paused) this.play();
-      this.outstanding.delete(this.cursor);
+      this.outstanding.clear();
+      this.preparing.clear();
       this.request(this.cursor, PRIORITY.now);
       return "asked for the sentence again";
     }
@@ -275,13 +324,109 @@ export class ContinuousSession implements ContinuousHandle {
 
   // ── Core ──────────────────────────────────────────────────────────────────
 
-  private key(i: number): string {
-    let k = this.keys.get(i);
-    if (!k) {
-      k = clipKey(this.bookId, this.voice, this.src.text(i));
-      this.keys.set(i, k);
+  /** The clip in memory, if it's there. */
+  private clip(r: ClipRef): TimedClip | undefined {
+    return memory.get(this.key(r));
+  }
+
+  private key(r: ClipRef): string {
+    return clipKey(this.shelf.bookId, this.shelf.voice, r.key);
+  }
+
+  private beingMade(passage: Passage): boolean {
+    return isBeingMade(passageKey(this.shelf.bookId, this.shelf.voice, passage));
+  }
+
+  /** The starter clip that could stand in for a part of sentence `i`, if one was ever planned. */
+  private starterFor(i: number, r: ClipRef): ClipRef | undefined {
+    return startersOf.get(this.book)?.get(i)?.get(r.passage.sentences[r.n].part);
+  }
+
+  /**
+   * Where sentence `i`'s audio comes from, part by part: whatever is in memory, else what is
+   * stored, else this session's starter, else the regular passage. [] when there is nothing
+   * to say; null when its text isn't prepared yet.
+   */
+  private partsOf(i: number): ClipRef[] | null {
+    const refs = this.book.clips(i);
+    if (!refs || !startersOf.get(this.book)?.has(i)) return refs;
+    return refs.map((r) => {
+      const s = this.starterFor(i, r);
+      if (!s || this.clip(r)) return r;
+      if (this.clip(s)) return s;
+      return this.starters.has(s.passage.key) && !isStored(this.key(r)) && !this.beingMade(r.passage) ? s : r;
+    });
+  }
+
+  /** Everything needed to play sentence `i` is in memory. */
+  private ready(i: number): boolean {
+    return this.partsOf(i)?.every((r) => this.clip(r)) ?? false;
+  }
+
+  /** Decide how to start: with the regular passage if its audio is there, else with a short starter. False: not known yet. */
+  private choose(): boolean {
+    if (this.chosen) return true;
+    let i = this.cursor;
+    while (i < this.src.count && this.book.clips(i)?.length === 0) i++;
+    if (i < this.src.count) {
+      if (!this.book.ready(i) || !clipsListed()) {
+        this.prepare(i);
+        return false;
+      }
+      const refs = this.book.clips(i)!;
+      const coming = refs.every((r) => {
+        const s = this.starterFor(i, r);
+        return this.clip(r) || isStored(this.key(r)) || this.beingMade(r.passage) || (s && (this.clip(s) || this.beingMade(s.passage)));
+      });
+      if (coming) {
+        // Skipping about near a jump: the starters made (or being made) for it serve to the end of the passage.
+        for (const s of refs[refs.length - 1].passage.sentences) {
+          const starter = s.index >= i && startersOf.get(this.book)?.get(s.index)?.get(s.part);
+          if (starter) this.starters.add(starter.passage.key);
+        }
+      } else this.planStarters(i);
     }
-    return k;
+    this.chosen = true;
+    return true;
+  }
+
+  /** Short passages to begin with at sentence `i`; from the next regular passage on, the book's plan applies. */
+  private planStarters(i: number) {
+    let all = startersOf.get(this.book);
+    if (!all) startersOf.set(this.book, (all = new Map()));
+    for (const passage of this.book.starters(i) ?? []) {
+      if (!passage.starter) continue; // the regular passage is short enough to begin with
+      this.starters.add(passage.key);
+      passage.sentences.forEach((s, n) => {
+        const parts = all.get(s.index) ?? new Map<number, ClipRef>();
+        all.set(s.index, parts.set(s.part, { passage, n, key: clipKeyOf(passage, n) }));
+      });
+    }
+  }
+
+  /** Turn the section sentence `i` is in into phonemes and passages (and read the list of stored clips), then carry on. */
+  private prepare(i: number) {
+    const [from] = this.book.range(i);
+    if (this.preparing.has(from)) return;
+    this.preparing.add(from);
+    Promise.all([this.book.ensure(i), knownClips()]).then(
+      () => {
+        this.preparing.delete(from);
+        this.carryOn();
+      },
+      (err: unknown) => {
+        this.preparing.delete(from);
+        logDiag("error", `Preparing the text failed: ${err instanceof Error ? err.message : String(err)}`, { at: i });
+        if (this.mode === "waiting" && this.book.range(this.cursor)[0] === from) this.cb.onError(new Error("The narrator's dictionary couldn't be loaded. Check your connection and press play again."));
+      },
+    );
+  }
+
+  /** Something arrived: play it if it's what we were waiting for, and ask for more. */
+  private carryOn() {
+    if (this.mode === "stopped" || this.mode === "ended") return;
+    if (this.mode === "waiting") this.advance();
+    this.fill();
   }
 
   private hidden() {
@@ -291,6 +436,8 @@ export class ContinuousSession implements ContinuousHandle {
   /** Play whatever is ready from the cursor on, or wait for it. Never awaits. */
   private advance() {
     if (this.mode === "stopped") return;
+    // Nothing to say (a row of asterisks): step over it.
+    while (this.cursor < this.src.count && this.book.clips(this.cursor)?.length === 0) this.cursor++;
     if (this.cursor >= this.src.count) {
       this.mode = "ended";
       this.stopFollowing();
@@ -300,44 +447,67 @@ export class ContinuousSession implements ContinuousHandle {
       this.cb.onEnd();
       return;
     }
-    const chunk = this.compose(this.cursor);
-    if (chunk) this.playChunk(chunk.chunk, chunk.parts);
+    const chunk = this.choose() ? this.compose(this.cursor) : null;
+    if (chunk) this.playChunk(chunk.chunk, chunk.parts, chunk.next);
     else this.wait();
   }
 
-  private compose(from: number): { chunk: Chunk; parts: BlobPart[] } | null {
+  private compose(from: number): { chunk: Chunk; parts: BlobPart[]; next: number } | null {
     const max = this.hidden() ? CHUNK_SECS.hidden : CHUNK_SECS.visible;
     const entries: Entry[] = [];
     const parts: BlobPart[] = [];
     let t = 0;
-    let sampleRate = 0;
-    for (let i = from; i < this.src.count && (entries.length === 0 || t < max); i++) {
-      const clip = memory.get(this.key(i));
-      if (!clip) break;
-      if (sampleRate && clip.sampleRate !== sampleRate) break; // never mix formats in one stream
-      sampleRate = clip.sampleRate;
-      parts.push(clip.frames as BlobPart);
-      const start = t;
-      t += clip.seconds;
-      const end = t;
-      const pause = i < this.src.count - 1 ? this.src.pauseAfterMs(i) : 0;
-      if (pause > 0) {
-        const s = silence(pause, clip.header);
-        parts.push(s.bytes as BlobPart);
-        t += s.seconds;
-      }
-      entries.push({ index: i, start, end, next: t, timing: clip.timing, words: null });
+    /** The clip before, and the pause planned after it. */
+    let before: { clip: TimedClip; pauseMs: number } | null = null;
+    const place = (after: TimedClip | null) => {
+      const gap = before ? gapBetween(before.pauseMs, before.clip, after) : 0;
+      if (!before || !gap) return;
+      const s = silence(gap, before.clip.header);
+      parts.push(s.bytes as BlobPart);
+      t += s.seconds;
+    };
+    let i = from;
+    for (; i < this.src.count && (entries.length === 0 || t < max); i++) {
+      const refs = this.partsOf(i);
+      if (!refs) break;
+      if (!refs.length) continue;
+      const clips = refs.map((r) => this.clip(r));
+      if (!clips.every((c): c is TimedClip => Boolean(c))) break;
+      if (before && clips.some((c) => c.sampleRate !== before!.clip.sampleRate)) break; // never mix formats in one stream
+      let start = t;
+      let end = t;
+      const timing: ClipTiming = { v: 1, sr: clips[0].sampleRate, parts: [] };
+      let timed = true;
+      clips.forEach((clip, k) => {
+        place(clip);
+        if (k === 0) {
+          start = t;
+          if (entries.length) entries[entries.length - 1].next = t;
+        }
+        parts.push(clip.frames as BlobPart);
+        if (clip.timing?.parts.length) for (const p of clip.timing.parts) timing.parts.push({ ...p, at: p.at + Math.round((t - start) * timing.sr) });
+        else timed = false;
+        const e = edges(clip);
+        end = Math.min(t + clip.seconds, clip.timing?.length ? t + (MP3_DELAY_SAMPLES + clip.timing.length - e.tail) / clip.sampleRate + WORD_LINGER_S : Infinity);
+        t += clip.seconds;
+        before = { clip, pauseMs: k < clips.length - 1 ? PAUSE_MS.part : this.book.pauseAfter(i) };
+      });
+      entries.push({ index: i, start, end, next: t, timing: timed ? timing : null, words: null });
     }
-    return entries.length ? { chunk: { entries, duration: t }, parts } : null;
+    if (!entries.length) return null;
+    // Silent sentences at the end belong to this chunk; then the pause before whatever comes next.
+    if (i < this.src.count) place(null);
+    entries[entries.length - 1].next = t;
+    return { chunk: { entries, duration: t }, parts, next: i };
   }
 
-  private playChunk(chunk: Chunk, parts: BlobPart[]) {
+  private playChunk(chunk: Chunk, parts: BlobPart[], next: number) {
     const a = this.audio;
     const old = this.url;
     this.url = URL.createObjectURL(new Blob(parts, { type: "audio/mpeg" }));
     this.chunk = chunk;
     this.entryIdx = 0;
-    this.cursor = chunk.entries[chunk.entries.length - 1].index + 1;
+    this.cursor = next;
     if (this.mode === "waiting" && this.hasPlayed) {
       logDiag("underrun-end", undefined, { waitedMs: Math.round(performance.now() - this.modeSince), at: chunk.entries[0].index });
     }
@@ -378,20 +548,23 @@ export class ContinuousSession implements ContinuousHandle {
     this.wordTimer = null;
   }
 
-  /** Word times for a sentence: from Kokoro's durations when the clip has them, else estimated. */
+  /** Word times for a sentence: counted off from the voice's own durations, else lined up by likeness, else estimated. */
   private wordsFor(e: Entry): WordTime[] {
     if (e.words) return e.words;
-    const sentence = this.src.sentence?.(e.index);
-    const display = sentence?.display ?? this.src.text(e.index);
-    const words =
-      sentence?.words ??
-      Array.from(display.matchAll(/\S+/g), (m) => ({ start: m.index ?? 0, end: (m.index ?? 0) + m[0].length, spoken: m[0] }));
-    const speech = Math.max(0.05, e.end - e.start - MP3_DELAY_S);
-    if (e.timing) {
-      // Timings are measured from the start of the stored clip (the MP3 delay is already in them).
-      e.words = wordTimes(display, words, e.timing, speech).times;
+    const unit = this.book.unit(e.index);
+    const exact = unit && e.timing ? tokenTimes(unit.tokens, unit.phonemes, e.timing) : null;
+    if (exact) {
+      e.words = exact.map((w) => ({ start: w.start, end: w.end, t0: w.from, t1: w.to }));
     } else {
-      e.words = estimateWords(display, words, speech, 0.06).map((w) => ({ ...w, t0: w.t0 + MP3_DELAY_S, t1: w.t1 + MP3_DELAY_S }));
+      const display = this.src.text(e.index);
+      const words: SpeechWord[] = unit
+        ? unit.tokens.filter((x) => x.isWord && x.phonemes).map((x) => ({ start: x.start, end: x.end, spoken: x.spoken }))
+        : Array.from(display.matchAll(/\S+/g), (m) => ({ start: m.index ?? 0, end: (m.index ?? 0) + m[0].length, spoken: m[0] }));
+      const delay = MP3_DELAY_SAMPLES / 24000;
+      const speech = Math.max(0.05, e.end - e.start - delay);
+      e.words = e.timing
+        ? wordTimes(display, words, e.timing, speech).times // measured from the start of the stored clip (the MP3 delay is already in them)
+        : estimateWords(display, words, speech, 0.06).map((w) => ({ ...w, t0: w.t0 + delay, t1: w.t1 + delay }));
     }
     return e.words;
   }
@@ -442,27 +615,37 @@ export class ContinuousSession implements ContinuousHandle {
     });
   }
 
+  /** Get sentence `i`'s audio into memory: read it from storage, or have its passage made. */
   private request(i: number, priority: number) {
     if (i >= this.src.count) return;
-    const key = this.key(i);
-    if (this.outstanding.has(i)) {
-      promote(key, priority);
-      return;
+    if (!this.chosen && !this.choose()) return;
+    const refs = this.partsOf(i);
+    if (!refs) return this.prepare(i);
+    for (const r of refs) {
+      if (this.clip(r)) continue;
+      const clip = this.key(r);
+      const work = passageKey(this.shelf.bookId, this.shelf.voice, r.passage);
+      const stored = !r.passage.starter && isStored(clip);
+      const id = stored ? clip : work;
+      const busy = this.outstanding.has(id);
+      if (busy) {
+        if (!stored) hurry(work, this.owner, priority);
+        continue;
+      }
+      this.outstanding.set(id, stored ? "reading" : "making");
+      (stored ? readClip(clip) : makeClips(this.shelf, r.passage, priority, this.owner)).then(
+        () => {
+          this.outstanding.delete(id);
+          this.carryOn();
+        },
+        (err: unknown) => {
+          this.outstanding.delete(id);
+          if (this.mode === "stopped" || (err as { name?: string })?.name === "AbortError") return;
+          const needed = this.mode === "waiting" && (this.partsOf(this.cursor) ?? []).some((x) => x.passage.key === r.passage.key && !this.clip(x));
+          if (needed) this.cb.onError(err instanceof Error ? err : new Error(String(err)));
+        },
+      );
     }
-    this.outstanding.add(i);
-    loadClip(key, this.src.text(i), this.voice, priority).then(
-      () => {
-        this.outstanding.delete(i);
-        if (this.mode === "stopped") return;
-        if (this.mode === "waiting" && i === this.cursor) this.advance();
-        this.fill();
-      },
-      (err: unknown) => {
-        this.outstanding.delete(i);
-        if (this.mode === "stopped" || (err as { name?: string })?.name === "AbortError") return;
-        if (this.mode === "waiting" && i === this.cursor) this.cb.onError(err instanceof Error ? err : new Error(String(err)));
-      },
-    );
   }
 
   private targets(): BufferTargets {
@@ -479,11 +662,26 @@ export class ContinuousSession implements ContinuousHandle {
     let ahead = this.chunk && this.mode === "playing" ? Math.max(0, this.chunk.duration - this.audio.currentTime) : 0;
     let i = this.cursor;
     for (; i < this.src.count && ahead / rate < limit; i++) {
-      const clip = memory.get(this.key(i));
-      if (!clip) return { secs: ahead / rate, toEnd: false };
-      ahead += clip.seconds + this.src.pauseAfterMs(i) / 1000;
+      const secs = this.secondsOf(i);
+      if (secs === null) return { secs: ahead / rate, toEnd: false };
+      ahead += secs;
     }
     return { secs: ahead / rate, toEnd: i >= this.src.count };
+  }
+
+  /** Seconds sentence `i` takes with the pause after it, if it's in memory (null if not). */
+  private secondsOf(i: number): number | null {
+    const refs = this.partsOf(i);
+    if (!refs) return null;
+    let secs = 0;
+    let last: TimedClip | null = null;
+    for (const r of refs) {
+      const clip = this.clip(r);
+      if (!clip) return null;
+      secs += clip.seconds;
+      last = clip;
+    }
+    return last ? secs + gapBetween(this.book.pauseAfter(i), last, null) / 1000 : 0;
   }
 
   bufferInfo() {
@@ -510,20 +708,28 @@ export class ContinuousSession implements ContinuousHandle {
     if (!this.hyst.refilling) return;
     const target = t.high * Math.max(0.25, this.opts.rate);
     let ahead = this.chunk && this.mode === "playing" ? Math.max(0, this.chunk.duration - this.audio.currentTime) : 0;
-    let busy = this.outstanding.size;
+    const busy = { reading: 0, making: 0 };
+    for (const kind of this.outstanding.values()) busy[kind]++;
+    if (!this.choose()) return; // carries on when it's known how to start
     for (let i = this.cursor; i < this.src.count && ahead < target; i++) {
-      const clip = memory.get(this.key(i));
-      const pause = this.src.pauseAfterMs(i) / 1000;
-      if (clip) {
-        ahead += clip.seconds + pause;
+      const secs = this.secondsOf(i);
+      if (secs !== null) {
+        ahead += secs;
         continue;
       }
-      ahead += this.src.text(i).length / CHARS_PER_SEC + pause;
-      if (this.outstanding.has(i)) continue;
-      if (busy >= MAX_OUTSTANDING) break;
-      busy++;
-      // The very next sentence is urgent if little is left to play.
-      this.request(i, i === this.cursor && ahead < 20 ? PRIORITY.now : PRIORITY.soon);
+      const refs = this.partsOf(i);
+      if (!refs) {
+        this.prepare(i);
+        break;
+      }
+      const asked = this.outstanding.size;
+      const makes = refs.some((r) => !this.clip(r) && (r.passage.starter || !isStored(this.key(r))) && !this.outstanding.has(passageKey(this.shelf.bookId, this.shelf.voice, r.passage)));
+      if (makes ? busy.making >= MAX_MAKING : busy.reading >= MAX_READING) break;
+      // What plays next is urgent while little is left to play.
+      this.request(i, ahead < URGENT_SECS ? PRIORITY.now : PRIORITY.soon);
+      busy[makes ? "making" : "reading"] += this.outstanding.size - asked;
+      for (const r of refs) ahead += (r.passage.seconds * (r.passage.sentences[r.n].tokenEnd - r.passage.sentences[r.n].tokenStart)) / Math.max(1, r.passage.tokens);
+      ahead += this.book.pauseAfter(i) / 1000;
     }
   }
 

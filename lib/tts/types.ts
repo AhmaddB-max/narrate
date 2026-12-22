@@ -4,10 +4,12 @@
  * The narration controller only ever talks to this interface, so adding a new
  * engine (Azure, Google, a local model…) means implementing one class and
  * registering it in ./registry.ts. Providers speak ONE short text at a time;
- * sequencing, pauses and highlighting are the controller's job.
+ * sequencing, pauses and highlighting are the controller's job. (The on-device
+ * narrator plays a whole book by itself instead, see ContinuousSource.)
  */
 
-import type { SpokenSentence } from "@/lib/text/pronounce";
+import type { Override } from "@/lib/text/speech";
+import type { BookSpeech } from "./speech-plan";
 
 export type ProviderId = "web-speech" | "kokoro" | "claude" | "openai" | "elevenlabs";
 
@@ -28,6 +30,8 @@ export interface SpeakOptions {
   voiceId?: string;
   rate: number;
   volume: number;
+  /** Your pronunciations, for providers that take plain text and make their own phonemes (`ownPhonemes`). */
+  overrides?: readonly Override[];
 }
 
 export interface SpeakCallbacks {
@@ -54,12 +58,10 @@ export interface SpeechHandle {
  */
 export interface ContinuousSource {
   readonly count: number;
-  /** What the voice reads for this sentence (the page's text with pronunciation fixes applied). */
+  /** The sentences as phonemes, grouped into passages, with the pauses between them. */
+  readonly book: BookSpeech;
+  /** The sentence as shown. */
   text(index: number): string;
-  /** Silence after this sentence, at 1× speed. */
-  pauseAfterMs(index: number): number;
-  /** The sentence as shown, with what is spoken for each word (for word-by-word highlighting). */
-  sentence?(index: number): SpokenSentence;
 }
 
 export interface ContinuousCallbacks {
@@ -86,6 +88,8 @@ export interface ContinuousHealth {
   progressAt: number;
   /** performance.now() when the current mode began. */
   modeSince: number;
+  /** While waiting: seconds of audio that have to be made before it can go on. */
+  pendingSeconds?: number;
 }
 
 export interface ContinuousHandle extends SpeechHandle {
@@ -101,6 +105,11 @@ export interface TTSProvider {
   readonly label: string;
   /** "native" = real word timings, "estimated" = interpolated from audio time, "none". */
   readonly wordTiming: "native" | "estimated" | "none";
+  /**
+   * Turns plain text into sounds itself, as it does for a book (`speak` then takes the text as
+   * written, of any length, and `SpeakOptions.overrides`). Others get text with the words they misread respelled.
+   */
+  readonly ownPhonemes?: boolean;
   isSupported(): boolean;
   getVoices(): Promise<Voice[]>;
   speak(text: string, options: SpeakOptions, callbacks: SpeakCallbacks): SpeechHandle;

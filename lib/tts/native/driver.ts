@@ -1,17 +1,30 @@
 "use client";
 
+import { toast } from "sonner";
 import { logDiag, registerDiagnosticsSection } from "@/lib/diagnostics";
 import { isNativeApp } from "@/lib/platform/native";
 import { usePlayerStore, type PlayerStatus } from "@/lib/store/player-store";
 import { useProgressStore } from "@/lib/store/progress-store";
 import { useSettingsStore } from "@/lib/store/settings-store";
 import type { NarrationIndex } from "@/lib/text/narration";
-import { nativeLexicon, type SpokenSentence } from "@/lib/text/pronounce";
-import { estimateWords, isClipTiming, nextWordChange, wordAt, wordTimes, type WordTime } from "../timing";
+import type { SpokenSentence } from "@/lib/text/pronounce";
+import { usePronunciationStore } from "@/lib/store/pronunciation-store";
+import { BookSpeech, tokenTimes } from "../speech-plan";
+import { estimateWords, isClipTiming, nextWordChange, wordAt, wordTimes, type ClipTiming, type WordTime } from "../timing";
 import { useKokoroStore } from "../kokoro/engine";
 import { useOfflineStore } from "../kokoro/offline";
 import { DEFAULT_KOKORO_VOICE } from "../kokoro/voices";
-import { NarrateAudio, type NativeModelInfo, type NativeOfflineInfo, type NativeProgressEvent, type NativeSnapshot, type NativeStateEvent } from "./bridge";
+import {
+  NarrateAudio,
+  type NativeModelInfo,
+  type NativeNeedSectionsEvent,
+  type NativeOfflineInfo,
+  type NativePlanReply,
+  type NativeProgressEvent,
+  type NativeSnapshot,
+  type NativeStateEvent,
+} from "./bridge";
+import { nativePlan, sectionJson, type NativePlan } from "./speech";
 
 /**
  * The narration controller's path for the iPhone app: the whole book goes to
@@ -19,6 +32,12 @@ import { NarrateAudio, type NativeModelInfo, type NativeOfflineInfo, type Native
  * locked), and this mirrors what it reports into the same stores the web
  * player uses (highlighting, auto-scroll, progress, the narrator's download
  * state, offline saving). Commands are sent in order, one after another.
+ *
+ * Turning text into sounds happens here (`BookSpeech`), because the native side
+ * has no text rules of its own. iOS stops this page when the screen is locked,
+ * so the whole book's plan is sent as soon as it's ready, section by section,
+ * the listener's part first. The native side stores it; opened again, only one
+ * section is sent, to check that it would still sound the same.
  */
 
 interface BookInfo {
@@ -26,8 +45,9 @@ interface BookInfo {
   index: NarrationIndex;
   meta: { title: string; author?: string; chapterTitles: string[] };
   start: number;
-  pauseAfterMs: (i: number) => number;
-  /** What the narrator reads for sentence i, and its words. */
+  /** (Pauses are part of the plan now.) */
+  pauseAfterMs?: (i: number) => number;
+  /** The words of sentence i with a guess of what is said for each (used until the real times are here). */
   sentence: (i: number) => SpokenSentence;
   /** Changes when your pronunciations change (the book is sent again). */
   version: number;
@@ -39,17 +59,34 @@ interface ControllerHooks {
   onError: (err: Error) => void;
 }
 
+/** The open book as the current voice speaks it. */
+interface Speech {
+  bookId: string;
+  book: BookSpeech;
+  plan: NativePlan;
+  /** Sections the native side still needs. */
+  missing: Set<number>;
+  /** The listener's place: sections from there on go first. */
+  near: number;
+  /** One section has been sent, so a stored plan has been checked. */
+  checked: boolean;
+  sending: boolean;
+}
+
+/** Fewer sentences of old audio than this aren't worth a message. */
+const WORTH_MENTIONING = 40;
+
 class NativeNarration {
   private started = false;
   private book: BookInfo | null = null;
-  private attached: { id: string; index: NarrationIndex; version: number } | null = null;
+  private attached: { id: string; index: NarrationIndex; version: number; voice: string } | null = null;
+  private speech: Speech | null = null;
   private chain: Promise<unknown> = Promise.resolve();
   private hooks: ControllerHooks | null = null;
   /** Word times per sentence: real ones from the stored clip's durations, or an estimate until they arrive. */
-  private words = new Map<number, { times: WordTime[]; real: boolean }>();
+  private words = new Map<number, { times: WordTime[]; real: boolean; seconds: number }>();
   private asked = new Set<number>();
   private lastState: string | null = null;
-  private lexiconSent: Promise<unknown> | null = null;
   /** Last position report, to move the highlight on between reports (they come at most twice a second). */
   private last: { index: number; position: number; duration: number; at: number } | null = null;
   /** Timer for the next word: one wake-up per word, none while the page is hidden. */
@@ -64,8 +101,11 @@ class NativeNarration {
     void NarrateAudio.addListener("progress", (e) => this.onProgress(e));
     void NarrateAudio.addListener("model", (e) => this.onModel(e));
     void NarrateAudio.addListener("offline", (e) => this.onOffline(e));
+    void NarrateAudio.addListener("needSections", (e) => this.onNeedSections(e));
+    void NarrateAudio.addListener("improved", (e) => {
+      if (e.sentences >= WORTH_MENTIONING && this.book?.id === e.bookId) toast("Improved narration", { description: "This book's audio is being made again." });
+    });
     registerDiagnosticsSection(async () => (await NarrateAudio.diagnostics()).text);
-    this.sendLexicon();
     this.sendPowerPolicy();
     useSettingsStore.subscribe((s, prev) => {
       if (s.backgroundSave !== prev.backgroundSave) this.sendPowerPolicy();
@@ -78,20 +118,6 @@ class NativeNarration {
     void NarrateAudio.modelStatus()
       .then((m) => this.onModel(m))
       .catch(() => {});
-  }
-
-  /**
-   * Give the native voice Narrate's pronunciation dictionary (once per launch;
-   * the native side also keeps it, so it applies before the page is awake):
-   * common inflected words FluidAudio would otherwise guess ("countries"), and
-   * the alternative readings of heteronyms ("we live" vs "a live show").
-   */
-  private sendLexicon() {
-    // Sent directly, not through the command queue: loadBook (queued) waits for it.
-    this.lexiconSent ??= nativeLexicon()
-      .then((entries) => NarrateAudio.setLexicon({ entries }))
-      .catch((err: unknown) => logDiag("error", `Native setLexicon: ${err instanceof Error ? err.message : String(err)}`));
-    return this.lexiconSent;
   }
 
   /** "Save the whole book in the background" lives natively too, so it applies while the page sleeps. */
@@ -126,40 +152,119 @@ class NativeNarration {
     if (sendNow) this.ensureAttached();
   }
 
-  private ensureAttached() {
-    const b = this.book;
-    if (!b || (this.attached?.id === b.id && this.attached.index === b.index && this.attached.version === b.version)) return;
-    // Only your pronunciations changed: the same book with some sentences reworded. Keep playing from here.
-    const resume = this.attached?.id === b.id && this.attached.index === b.index && usePlayerStore.getState().status === "playing";
-    this.attached = { id: b.id, index: b.index, version: b.version };
+  private voice(): string {
+    return useSettingsStore.getState().voices.kokoro ?? DEFAULT_KOKORO_VOICE;
+  }
+
+  /** Work out (lazily) how the book is spoken with this voice and your pronunciations. */
+  private speak(b: BookInfo, voice: string): Speech {
+    const overrides = usePronunciationStore.getState().entries;
+    const book = new BookSpeech(b.index.segments, { voice, overrides });
+    this.speech = { bookId: b.id, book, plan: nativePlan(book, b.index.segments, overrides), missing: new Set(), near: 0, checked: false, sending: false };
     this.words.clear();
     this.asked.clear();
-    const lexicon = this.sendLexicon();
+    return this.speech;
+  }
+
+  private ensureAttached() {
+    const b = this.book;
+    const a = this.attached;
+    const voice = this.voice();
+    const sameBook = b && a?.id === b.id && a.index === b.index;
+    if (!b || (sameBook && a.version === b.version && a.voice === voice)) return;
+    this.attached = { id: b.id, index: b.index, version: b.version, voice };
+    const speech = this.speak(b, voice);
+    if (sameBook) {
+      void this.replan(speech);
+      return;
+    }
     void this.run("loadBook", async () => {
-      await lexicon; // the dictionary decides each sentence's stored-audio key, so it comes first
       const s = useSettingsStore.getState();
       const p = usePlayerStore.getState();
       const segs = b.index.segments;
-      const spoken = segs.map((_, i) => b.sentence(i));
-      const snap = await NarrateAudio.loadBook({
+      const reply = await NarrateAudio.loadBook({
         bookId: b.id,
-        texts: spoken.map((x) => x.spoken),
-        cacheKeys: spoken.map((x) => x.cacheKey),
-        pausesMs: segs.map((_, i) => b.pauseAfterMs(i)),
+        texts: segs.map((x) => x.text),
+        blockEnds: segs.map((x) => (x.endsBlock || x.isHeading ? 1 : 0)),
+        headings: segs.map((x) => (x.isHeading ? 1 : 0)),
         chapters: segs.map((x) => x.chapterIndex),
         chapterTitles: b.meta.chapterTitles,
         title: b.meta.title,
         author: b.meta.author,
         startIndex: p.bookId === b.id ? p.index : b.start,
         startUpdatedAt: useProgressStore.getState().progress[b.id]?.updatedAt ?? 0,
-        voice: s.voices.kokoro ?? DEFAULT_KOKORO_VOICE,
         rate: s.rate,
         volume: s.muted ? 0 : s.volume,
+        plan: speech.plan,
       });
-      logDiag("native-load", undefined, { sentences: segs.length, at: snap.index, state: snap.state });
-      this.applySnapshot(snap, true);
-      if (resume && snap.state !== "playing") this.applySnapshot(await NarrateAudio.play({ index: usePlayerStore.getState().index }));
+      logDiag("native-load", undefined, { sentences: segs.length, at: reply.index, state: reply.state, missing: `${reply.missing?.length ?? "?"}/${speech.plan.sectionStarts.length}` });
+      this.applySnapshot(reply, true);
+      this.planReplied(speech, reply);
     });
+  }
+
+  /**
+   * Same book, but another voice or other pronunciations: it carries on where it is. The part
+   * being heard goes along, so there's no wait for it.
+   */
+  private replan(speech: Speech) {
+    return this.run("setPlan", async () => {
+      const at = this.clamp(usePlayerStore.getState().index);
+      await speech.book.ensure(at);
+      if (this.speech !== speech) return; // changed again meanwhile
+      const reply = await NarrateAudio.setPlan({ bookId: speech.bookId, plan: { ...speech.plan, sections: [sectionJson(speech.book, at)] } });
+      speech.checked = true;
+      this.applySnapshot(reply);
+      this.planReplied(speech, reply);
+    });
+  }
+
+  // ── The book's plan ──────────────────────────────────────────────────────
+
+  private planReplied(speech: Speech, reply: NativePlanReply) {
+    if (this.speech !== speech) return;
+    speech.missing = new Set(reply.missing);
+    speech.near = this.clamp(reply.index);
+    void this.sendSections(speech);
+  }
+
+  private onNeedSections(e: NativeNeedSectionsEvent) {
+    const speech = this.speech;
+    if (!speech || speech.bookId !== e.bookId || speech.plan.key !== e.planKey) return;
+    speech.missing = new Set(e.missing);
+    void this.sendSections(speech);
+  }
+
+  /** Prepare and send what's missing, from the listener onwards and then from the start. One at a time, in small slices. */
+  private async sendSections(speech: Speech) {
+    if (speech.sending) return; // the loop below picks up what changed
+    speech.sending = true;
+    const { plan, book } = speech;
+    try {
+      while (this.speech === speech) {
+        const p = usePlayerStore.getState();
+        if (p.bookId === speech.bookId) speech.near = this.clamp(p.index); // the listener may have moved on
+        const here = plan.sectionStarts.findLastIndex((from) => from <= speech.near);
+        // The listener's section goes even if it's stored there already: the native side compares
+        // it, so a plan made by an earlier version of the app is noticed.
+        const next = !speech.checked ? here : ([...speech.missing].sort((a, b) => a - b).find((k) => k >= here) ?? Math.min(...speech.missing));
+        if (!Number.isFinite(next)) break;
+        const from = plan.sectionStarts[next];
+        await book.ensure(from);
+        if (this.speech !== speech) return;
+        const reply = await NarrateAudio.sendSections({ bookId: speech.bookId, planKey: plan.key, sections: [sectionJson(book, from)] });
+        const first = !speech.checked;
+        speech.checked = true;
+        speech.missing.delete(next);
+        // A stored plan was out of date: everything is wanted again.
+        if (first) for (const k of reply.missing) if (k !== next) speech.missing.add(k);
+      }
+      if (this.speech === speech) logDiag("native-plan", undefined, { sections: plan.sectionStarts.length });
+    } catch (err) {
+      logDiag("error", `Native sendSections: ${err instanceof Error ? err.message : String(err)}`);
+    } finally {
+      speech.sending = false;
+    }
   }
 
   /** The book was closed (or another voice was chosen): stop and let go of it natively. */
@@ -167,6 +272,7 @@ class NativeNarration {
     if (!this.started) return;
     this.book = null;
     this.attached = null;
+    this.speech = null;
     this.words.clear();
     this.asked.clear();
     this.stopFollowing();
@@ -198,11 +304,12 @@ class NativeNarration {
     void this.run("setVolume", () => NarrateAudio.setVolume({ volume }));
   }
 
+  /** Another narrator voice, from the current sentence on. */
   setVoice(voice: string) {
-    // Another voice has its own audio, so its own word timings.
-    this.words.clear();
-    this.asked.clear();
-    void this.run("setVoice", () => NarrateAudio.setVoice({ voice }));
+    const b = this.book;
+    if (!b || !this.attached || this.attached.voice === voice) return;
+    this.attached = { ...this.attached, voice };
+    void this.replan(this.speak(b, voice));
   }
 
   setRouting(mode: "auto" | "cpu") {
@@ -299,24 +406,27 @@ class NativeNarration {
 
   /**
    * Ask the native side for a sentence's word timings (stored with its audio), once.
-   * `retry`: the sentence may not be generated yet, so a "none" answer is asked again
-   * later; for the sentence being heard "none" is final (audio stored before timings existed).
+   * `retry`: the sentence may not be made yet, so a "none" answer is asked again later.
    */
   private requestTimings(i: number, retry: boolean) {
     const b = this.book;
-    if (!b || i >= b.index.segments.length || this.asked.has(i) || this.timingsUnavailable) return;
+    const speech = this.speech;
+    if (!b || !speech || i >= b.index.segments.length || this.asked.has(i) || this.timingsUnavailable) return;
     this.asked.add(i);
-    const bookId = b.id;
     // Not through the command queue: this is a quick read and must not wait behind a play/seek.
-    NarrateAudio.wordTimings({ bookId, index: i })
-      .then((r) => {
-        if (this.book?.id !== bookId || !r?.timing || !isClipTiming(r.timing)) {
-          if (retry) this.asked.delete(i); // perhaps not generated yet: ask again when it's heard
+    NarrateAudio.wordTimings({ bookId: b.id, index: i })
+      .then(async (r) => {
+        if (this.speech !== speech) return;
+        if (!r?.timing || !isClipTiming(r.timing)) {
+          if (retry) this.asked.delete(i); // perhaps not made yet: ask again when it's heard
           return;
         }
-        const s = b.sentence(i);
-        const t = wordTimes(s.display, s.words, r.timing, 0);
-        if (t.real) this.words.set(i, t);
+        await speech.book.ensure(i);
+        const times = this.exactTimes(speech.book, i, r.timing) ?? this.alignedTimes(b, i, r.timing);
+        if (times && this.speech === speech) {
+          this.words.set(i, { times, real: true, seconds: r.seconds ?? 0 });
+          if (this.last?.index === i) this.showWord();
+        }
       })
       .catch(() => {
         // An app build without word timings: stop asking, estimates are used.
@@ -324,14 +434,35 @@ class NativeNarration {
       });
   }
 
+  /** The sounds were made from these very words, so their times can be counted off. */
+  private exactTimes(book: BookSpeech, i: number, timing: ClipTiming): WordTime[] | null {
+    const unit = book.unit(i);
+    const t = unit && tokenTimes(unit.tokens, unit.phonemes, timing);
+    return t?.length ? t.map((x) => ({ start: x.start, end: x.end, t0: x.from, t1: x.to })) : null;
+  }
+
+  /** When they don't add up: match them by likeness. */
+  private alignedTimes(b: BookInfo, i: number, timing: ClipTiming): WordTime[] | null {
+    const s = b.sentence(i);
+    const t = wordTimes(s.display, s.words, timing, 0);
+    return t.real ? t.times : null;
+  }
+
   private timesFor(i: number, duration: number): WordTime[] {
     const known = this.words.get(i);
-    if (known?.real) return known.times;
-    if (known && known.times.length && Math.abs((known.times.at(-1)?.t1 ?? 0) - duration) < 0.5) return known.times;
+    if (known?.real) {
+      if (!known.seconds || Math.abs(known.seconds - duration) < 0.05) return known.times;
+      // This sentence was made again since (first alone to start sooner, later with its passage): ask once more.
+      this.words.delete(i);
+      this.asked.delete(i);
+      this.requestTimings(i, true);
+      return known.times;
+    }
+    if (known && Math.abs(known.seconds - duration) < 0.5) return known.times;
     const s = this.book?.sentence(i);
     if (!s || !(duration > 0)) return [];
     const times = estimateWords(s.display, s.words, duration, 0.06);
-    this.words.set(i, { times, real: false });
+    this.words.set(i, { times, real: false, seconds: duration });
     return times;
   }
 

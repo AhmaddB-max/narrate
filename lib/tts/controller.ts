@@ -5,14 +5,16 @@ import { isNativeApp } from "@/lib/platform/native";
 import { usePlayerStore } from "@/lib/store/player-store";
 import { usePronunciationStore } from "@/lib/store/pronunciation-store";
 import { useSettingsStore } from "@/lib/store/settings-store";
-import { speakable, type SpeechEngine, type SpokenSentence } from "@/lib/text/pronounce";
+import { speakable, type SpokenSentence } from "@/lib/text/pronounce";
 import { countWords, splitSentences } from "@/lib/text/sentences";
 import { nextBlockStart, prevBlockStart, WORDS_PER_MINUTE, type NarrationIndex } from "@/lib/text/narration";
 import { toast } from "sonner";
+import { forgetOldClips } from "./kokoro/clip-cache";
 import { applyDevicePreference, engineHealth, restartWorker, useKokoroStore } from "./kokoro/engine";
 import { DEFAULT_KOKORO_VOICE } from "./kokoro/voices";
 import { nativeNarration } from "./native/driver";
 import { getProvider } from "./registry";
+import { BookSpeech } from "./speech-plan";
 import type { ContinuousHandle, ContinuousSource, SpeechHandle, TTSProvider } from "./types";
 
 /**
@@ -44,13 +46,15 @@ interface BookMetaForMedia {
   chapterTitles: string[];
 }
 
+/** Pauses for voices that speak sentence by sentence and end each with silence of their own (the narrator's are in ./passages.ts). */
 const PAUSE_AFTER_HEADING_MS = 750;
 const PAUSE_AFTER_PARAGRAPH_MS = 320;
 
 /** How long the playhead may stand still before the watchdog steps in (visible / hidden page). */
 const STALL_PLAYING_MS = { visible: 8_000, hidden: 25_000 } as const;
 const STALL_WAITING_MS = { visible: 20_000, hidden: 45_000 } as const;
-const CHARS_PER_SEC = 14;
+/** Tell people their saved audio is being replaced only if there was a fair amount of it (sentences). */
+const WORTH_MENTIONING = 40;
 /** Give up (and show an error) after this many full rounds of recovery without any progress. */
 const MAX_RECOVERY_ROUNDS = 3;
 
@@ -67,9 +71,9 @@ class NarrationController {
   private lastMediaChapter = -1;
   /** Set while the provider plays continuously (on-device narrator). */
   private session: ContinuousHandle | null = null;
-  private source: { index: NarrationIndex; version: number; src: ContinuousSource } | null = null;
-  /** What each voice reads for each sentence (pronunciation fixes applied), built on demand. */
-  private spoken = new Map<string, SpokenSentence>();
+  /** The open book as each voice speaks it (phonemes, passages, pauses). Made again when the text or your pronunciations change. */
+  private speech: { index: NarrationIndex; entries: unknown; byVoice: Map<string, BookSpeech> } | null = null;
+  private spoken = new Map<number, SpokenSentence>();
   private spokenIndex: NarrationIndex | null = null;
   /** Bumped whenever your pronunciations change. */
   private pronunciationVersion = 0;
@@ -145,29 +149,52 @@ class NarrationController {
     });
   }
 
-  /** The sentence as a given voice should read it (cached until the book or your pronunciations change). */
-  spokenFor(index: NarrationIndex, i: number, engine: SpeechEngine): SpokenSentence {
+  /** A sentence's words with a guess of what is said for each: what the iPhone app's highlight goes by until the real times arrive. */
+  private spokenFor(index: NarrationIndex, i: number): SpokenSentence {
     if (this.spokenIndex !== index) {
       this.spoken.clear();
       this.spokenIndex = index;
     }
-    const key = `${engine}|${i}`;
-    let s = this.spoken.get(key);
+    let s = this.spoken.get(i);
     if (!s) {
-      s = speakable(index.segments[i]?.text ?? "", engine, usePronunciationStore.getState().entries);
-      this.spoken.set(key, s);
+      s = speakable(index.segments[i]?.text ?? "", "web", usePronunciationStore.getState().entries);
+      this.spoken.set(i, s);
     }
     return s;
+  }
+
+  /**
+   * The book as one of the narrator's voices speaks it. The player, offline saving and the
+   * offline button share one, so each sentence is turned into sounds once.
+   */
+  speechFor(index: NarrationIndex, voice: string): BookSpeech {
+    const entries = usePronunciationStore.getState().entries;
+    if (this.speech?.index !== index || this.speech.entries !== entries) this.speech = { index, entries, byVoice: new Map() };
+    let book = this.speech.byVoice.get(voice);
+    if (!book) {
+      this.speech.byVoice.clear(); // one voice at a time is plenty to keep
+      book = new BookSpeech(index.segments, { voice, overrides: entries });
+      this.speech.byVoice.set(voice, book);
+    }
+    return book;
   }
 
   /** Your pronunciations changed: re-read affected sentences from the one being heard on. */
   private pronunciationsChanged() {
     this.pronunciationVersion++;
     this.spoken.clear();
-    this.source = null;
     const playing = usePlayerStore.getState().status === "playing" || usePlayerStore.getState().status === "loading";
     if (this.native()) this.attachNative();
     else if (playing) this.restartSoon(0);
+  }
+
+  /** Audio stored before passages can't be found any more: clear it out when its book is opened, and say so. */
+  private async replaceOldAudio(bookId: string) {
+    if (isNativeApp()) return;
+    const n = await forgetOldClips(bookId).catch(() => 0);
+    if (!n) return;
+    logDiag("audio-replaced", "Removed this book's audio from before the improved narration", { sentences: n });
+    if (n >= WORTH_MENTIONING) toast("Improved narration", { description: "This book's audio is being made again." });
   }
 
   /** Set when the on-device narrator can't load (e.g. its one-time download failed). */
@@ -184,15 +211,13 @@ class NarrationController {
     const meta = this.meta;
     const bookId = usePlayerStore.getState().bookId;
     if (!isNativeApp() || !index || !meta || !bookId) return;
-    const src = this.sourceFor(index);
     nativeNarration.setBook(
       {
         id: bookId,
         index,
         meta,
         start: start ?? usePlayerStore.getState().index,
-        pauseAfterMs: (i) => src.pauseAfterMs(i),
-        sentence: (i) => this.spokenFor(index, i, "native"),
+        sentence: (i) => this.spokenFor(index, i),
         version: this.pronunciationVersion,
       },
       this.native(),
@@ -212,7 +237,7 @@ class NarrationController {
 
   private speakOptions() {
     const s = useSettingsStore.getState();
-    return { voiceId: s.voices[s.provider], rate: s.rate, volume: this.volume() };
+    return { voiceId: s.voices[s.provider], rate: s.rate, volume: this.volume(), overrides: usePronunciationStore.getState().entries };
   }
 
   load(bookId: string, index: NarrationIndex, start: number, meta: BookMetaForMedia) {
@@ -234,6 +259,7 @@ class NarrationController {
     this.setupMediaSession();
     this.startWatchdog();
     this.attachNative(start);
+    void this.replaceOldAudio(bookId);
   }
 
   /** The reader registers how to save the reading position; called at moments a crash could follow. */
@@ -269,7 +295,7 @@ class NarrationController {
     this.stopAside();
     this.stopWatchdog();
     this.index = null;
-    this.source = null;
+    this.speech = null;
     usePlayerStore.setState({ bookId: null, status: "idle", word: null, total: 0, index: 0 });
     if (typeof navigator !== "undefined" && "mediaSession" in navigator) navigator.mediaSession.metadata = null;
   }
@@ -350,18 +376,8 @@ class NarrationController {
   }
 
   private sourceFor(index: NarrationIndex): ContinuousSource {
-    if (this.source?.index === index && this.source.version === this.pronunciationVersion) return this.source.src;
-    const src: ContinuousSource = {
-      count: index.segments.length,
-      text: (i) => this.spokenFor(index, i, "web").spoken,
-      sentence: (i) => this.spokenFor(index, i, "web"),
-      pauseAfterMs: (i) => {
-        const seg = index.segments[i];
-        return !seg ? 0 : seg.isHeading ? PAUSE_AFTER_HEADING_MS : seg.endsBlock ? PAUSE_AFTER_PARAGRAPH_MS : 0;
-      },
-    };
-    this.source = { index, version: this.pronunciationVersion, src };
-    return src;
+    const voice = useSettingsStore.getState().voices.kokoro ?? DEFAULT_KOKORO_VOICE;
+    return { count: index.segments.length, book: this.speechFor(index, voice), text: (i) => index.segments[i]?.text ?? "" };
   }
 
   /** Continuous playback: the provider plays on its own; we follow its position. */
@@ -503,7 +519,7 @@ class NarrationController {
           return;
         }
         const rate = useSettingsStore.getState().rate;
-        const pause = seg.isHeading ? PAUSE_AFTER_HEADING_MS : seg.endsBlock ? PAUSE_AFTER_PARAGRAPH_MS : 0;
+        const pause = plainPause(index, i);
         usePlayerStore.setState({ index: nextIndex, word: null });
         if (pause > 0) {
           this.gapTimer = setTimeout(() => token === this.gen && this.speakCurrent(), pause / rate);
@@ -560,12 +576,13 @@ class NarrationController {
         const engine = engineHealth();
         // Downloading or starting the model shows its own progress; that isn't a stall.
         if (engine.status !== "ready") return null;
-        // Slow devices need more time for long sentences: allow three times the expected work.
+        // Slow devices need more time for long passages: allow three times the expected work
+        // (what's being made now, which can't be interrupted, or what we're waiting for).
         const speed = useKokoroStore.getState().speed ?? 0.5;
-        const text = this.index?.segments[h.segment]?.text ?? "";
-        const expected = (text.length / CHARS_PER_SEC / Math.max(0.1, speed)) * 1000 * 3;
+        const seconds = Math.max(h.pendingSeconds ?? 0, engine.runningSeconds);
+        const expected = (seconds / Math.max(0.1, speed)) * 1000 * 3;
         const base = hidden ? STALL_WAITING_MS.hidden : STALL_WAITING_MS.visible;
-        // The worker talking (finishing other sentences) also counts as alive.
+        // The worker talking (finishing other passages) also counts as alive.
         const idle = Math.min(now - h.modeSince, engine.silentForMs);
         return { kind: "waiting", idle, limit: Math.max(base, expected), progressAt: h.progressAt };
       }
@@ -750,10 +767,12 @@ class NarrationController {
     const { status } = usePlayerStore.getState();
     if (status === "playing" || status === "loading") this.pause();
     this.stopAside();
-    const sentences = splitSentences(text.replace(/[*_#>`]/g, "").replace(/^\s*[-•]\s+/gm, ""));
+    const plain = text.replace(/[*_#>`]/g, "").replace(/^\s*[-•]\s+/gm, "");
+    const provider = this.provider();
+    // The narrator takes the whole text (it speaks several sentences in one go); other voices one sentence at a time.
+    const sentences = provider.ownPhonemes ? [plain].filter((t) => t.trim()) : splitSentences(plain);
     if (!sentences.length) return;
     const token = ++this.asideGen;
-    const provider = this.provider();
     usePlayerStore.setState({ aside: "playing" });
     const speakAt = (k: number) => {
       if (token !== this.asideGen) return;
@@ -778,27 +797,28 @@ class NarrationController {
 
   /**
    * Say a word or phrase exactly as the narrator would in a book (your
-   * pronunciations and the built-in fixes applied), for the "Fix pronunciation"
-   * preview. `extra` is tried as an unsaved pronunciation.
+   * pronunciations applied), for the "Fix pronunciation" preview. `extra` is
+   * tried as an unsaved pronunciation.
    */
   previewPronunciation(text: string, extra?: { word: string; say: string }) {
-    const engine: SpeechEngine = this.native() ? "native" : "web";
     const entries = usePronunciationStore.getState().entries.filter((e) => !extra || e.word !== extra.word);
-    const spoken = speakable(text, engine, extra ? [...entries, extra] : entries).spoken;
     const s = useSettingsStore.getState();
-    this.preview(s.voices[s.provider] ?? (s.provider === "kokoro" ? DEFAULT_KOKORO_VOICE : ""), spoken);
+    this.preview(s.voices[s.provider] ?? (s.provider === "kokoro" ? DEFAULT_KOKORO_VOICE : ""), text, extra ? [...entries, extra] : entries);
   }
 
   /** Short sample used by the voice picker. */
-  preview(voiceId: string, text = "This is how your book will sound.") {
-    this.provider().unlock?.();
+  preview(voiceId: string, text = "This is how your book will sound.", overrides = usePronunciationStore.getState().entries) {
+    const provider = this.provider();
+    provider.unlock?.();
     this.stopAside();
     const wasPlaying = usePlayerStore.getState().status === "playing";
     if (wasPlaying) this.pause();
     const s = useSettingsStore.getState();
     const token = ++this.asideGen;
     usePlayerStore.setState({ aside: "playing" });
-    this.asideHandle = this.provider().speak(text, { voiceId, rate: s.rate, volume: this.volume() }, {
+    // Voices that take plain text get the words they misread respelled.
+    const spoken = provider.ownPhonemes ? text : speakable(text, "web", overrides).spoken;
+    this.asideHandle = provider.speak(spoken, { voiceId, rate: s.rate, volume: this.volume(), overrides }, {
       onEnd: () => token === this.asideGen && usePlayerStore.setState({ aside: "idle" }),
       onError: () => token === this.asideGen && usePlayerStore.setState({ aside: "idle" }),
     });
@@ -841,6 +861,11 @@ class NarrationController {
     const status = usePlayerStore.getState().status;
     navigator.mediaSession.playbackState = status === "playing" ? "playing" : status === "paused" ? "paused" : "none";
   }
+}
+
+function plainPause(index: NarrationIndex, i: number): number {
+  const seg = index.segments[i];
+  return !seg ? 0 : seg.isHeading ? PAUSE_AFTER_HEADING_MS : seg.endsBlock ? PAUSE_AFTER_PARAGRAPH_MS : 0;
 }
 
 function clamp(n: number, min: number, max: number) {

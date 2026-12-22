@@ -3,6 +3,7 @@
 import { registerPlugin, type PluginListenerHandle } from "@capacitor/core";
 import type { BackgroundSave, SaveHold } from "../power-policy";
 import type { ClipTiming } from "../timing";
+import type { NativePlan } from "./speech";
 
 /**
  * The web side of the native narrator in the iPhone app. The Swift side is
@@ -122,12 +123,12 @@ export interface NativePackageProgress {
 
 export interface NativeLoadBookOptions {
   bookId: string;
-  /** What the narrator reads for each sentence (pronunciation fixes applied). */
+  /** The sentences as shown (to find the place again after an edit, and to guess lengths). */
   texts: string[];
-  /** Extra key per sentence for its stored audio ("" for none): changes when a dictionary fix changes how it sounds. */
-  cacheKeys?: string[];
-  /** Pause after each sentence in ms at 1× (also marks paragraph ends for the lock-screen buttons). */
-  pausesMs: number[];
+  /** 1 for the last sentence of a paragraph (and titles): the lock-screen buttons go by these. */
+  blockEnds: number[];
+  /** 1 for titles. */
+  headings: number[];
   chapters: number[];
   chapterTitles: string[];
   title: string;
@@ -135,20 +136,39 @@ export interface NativeLoadBookOptions {
   startIndex: number;
   /** When the page last saved its place (epoch ms); the native side keeps its own if newer. */
   startUpdatedAt: number;
-  voice: string;
   rate: number;
   volume: number;
+  /** How the book is spoken; its sections follow with sendSections (or come along here). */
+  plan: NativePlan & { sections?: string[] };
+}
+
+/** Which sections (positions in `plan.sectionStarts`) the native side doesn't have yet, the listener's first. */
+export interface NativeMissing {
+  missing: number[];
+}
+
+export interface NativePlanReply extends NativeSnapshot, NativeMissing {
+  planKey: string;
+}
+
+/** Part of the open book's plan is needed and isn't there (sent while the app is on screen). */
+export interface NativeNeedSectionsEvent extends NativeMissing {
+  bookId: string;
+  planKey: string;
 }
 
 export interface NarrateAudioPlugin {
-  loadBook(options: NativeLoadBookOptions): Promise<NativeSnapshot>;
+  loadBook(options: NativeLoadBookOptions): Promise<NativePlanReply>;
+  /** Another voice, or other pronunciations, for the open book: it carries on from the sentence being heard. */
+  setPlan(options: { bookId: string; plan: NativePlan & { sections?: string[] } }): Promise<NativePlanReply>;
+  /** More of the plan (JSON from ./speech.ts `sectionJson`). Ignored if the plan has changed since. */
+  sendSections(options: { bookId: string; planKey: string; sections: string[] }): Promise<NativeMissing>;
   unloadBook(): Promise<void>;
   play(options?: { index?: number }): Promise<NativeSnapshot>;
   pause(): Promise<NativeSnapshot>;
   seek(options: { index: number; play?: boolean }): Promise<NativeSnapshot>;
   setRate(options: { rate: number }): Promise<void>;
   setVolume(options: { volume: number }): Promise<void>;
-  setVoice(options: { voice: string }): Promise<void>;
   setRouting(options: { mode: "auto" | "cpu" }): Promise<void>;
   prepareModel(): Promise<NativeModelInfo>;
   modelStatus(): Promise<NativeModelInfo>;
@@ -157,13 +177,15 @@ export interface NarrateAudioPlugin {
   stopSaving(options: { bookId: string }): Promise<NativeOfflineInfo>;
   offlineProgress(options: { bookId: string }): Promise<NativeOfflineInfo>;
   deleteBook(options: { bookId: string }): Promise<void>;
-  speak(options: { text: string; voice: string; rate: number; volume: number }): Promise<{ completed: boolean }>;
+  /** A short text that isn't part of a book, as one section (./speech.ts `textSection`). */
+  speak(options: { section: string; voice: string; rate: number; volume: number }): Promise<{ completed: boolean }>;
   stopSpeaking(): Promise<void>;
   getState(): Promise<NativeSnapshot>;
-  /** Install Narrate's pronunciation dictionary (word → Misaki phonemes) in the voice's text frontend. */
-  setLexicon(options: { entries: Record<string, string> }): Promise<void>;
-  /** The word timings stored with a sentence's audio (Kokoro's phoneme durations); null until it's generated. */
-  wordTimings(options: { bookId: string; index: number }): Promise<{ timing: ClipTiming | null }>;
+  /**
+   * When each sound of a sentence is said (Kokoro's phoneme durations); null until it's made.
+   * `seconds`: length of the audio this belongs to.
+   */
+  wordTimings(options: { bookId: string; index: number }): Promise<{ timing: ClipTiming | null; seconds?: number }>;
   diagnostics(): Promise<{ text: string }>;
   /** "Save the whole book in the background": only while charging / always / never (kept natively, applies before the page wakes). */
   setPowerPolicy(options: { backgroundSave: BackgroundSave }): Promise<void>;
@@ -189,6 +211,9 @@ export interface NarrateAudioPlugin {
   addListener(event: "progress", fn: (e: NativeProgressEvent) => void): Promise<PluginListenerHandle>;
   addListener(event: "model", fn: (e: NativeModelInfo) => void): Promise<PluginListenerHandle>;
   addListener(event: "offline", fn: (e: NativeOfflineInfo) => void): Promise<PluginListenerHandle>;
+  addListener(event: "needSections", fn: (e: NativeNeedSectionsEvent) => void): Promise<PluginListenerHandle>;
+  /** This book's audio from before passages was removed (nothing can play it any more); it's made again. */
+  addListener(event: "improved", fn: (e: { bookId: string; sentences: number }) => void): Promise<PluginListenerHandle>;
   addListener(event: "export", fn: (e: NativePackageProgress) => void): Promise<PluginListenerHandle>;
   addListener(event: "import", fn: (e: NativePackageProgress) => void): Promise<PluginListenerHandle>;
   /** A .narratebook was unpacked (from the picker, AirDrop or "Open in Narrate"). Kept until listened to. */

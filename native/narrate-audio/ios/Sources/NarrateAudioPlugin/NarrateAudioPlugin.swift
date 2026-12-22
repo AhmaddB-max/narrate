@@ -7,7 +7,8 @@ import UniformTypeIdentifiers
 /// (lib/tts/native/bridge.ts is the other side). Calls arrive on Capacitor's
 /// bridge queue and are handed to the engine on the main thread.
 ///
-/// Events: "state", "progress", "model", "offline" (see NarrationEngine); "export",
+/// Events: "state", "progress", "model", "offline", "needSections" (part of the book's plan is
+/// missing), "improved" (old audio was cleared out) (see NarrationEngine); "export",
 /// "import", "imported", "importFailed" (a .narratebook being written or read, see BookPackage).
 @objc(NarrateAudioPlugin)
 public class NarrateAudioPlugin: CAPPlugin, CAPBridgedPlugin {
@@ -21,7 +22,7 @@ public class NarrateAudioPlugin: CAPPlugin, CAPBridgedPlugin {
         CAPPluginMethod(name: "seek", returnType: CAPPluginReturnPromise),
         CAPPluginMethod(name: "setRate", returnType: CAPPluginReturnPromise),
         CAPPluginMethod(name: "setVolume", returnType: CAPPluginReturnPromise),
-        CAPPluginMethod(name: "setVoice", returnType: CAPPluginReturnPromise),
+        CAPPluginMethod(name: "setPlan", returnType: CAPPluginReturnPromise),
         CAPPluginMethod(name: "setRouting", returnType: CAPPluginReturnPromise),
         CAPPluginMethod(name: "prepareModel", returnType: CAPPluginReturnPromise),
         CAPPluginMethod(name: "modelStatus", returnType: CAPPluginReturnPromise),
@@ -33,7 +34,7 @@ public class NarrateAudioPlugin: CAPPlugin, CAPBridgedPlugin {
         CAPPluginMethod(name: "stopSpeaking", returnType: CAPPluginReturnPromise),
         CAPPluginMethod(name: "getState", returnType: CAPPluginReturnPromise),
         CAPPluginMethod(name: "diagnostics", returnType: CAPPluginReturnPromise),
-        CAPPluginMethod(name: "setLexicon", returnType: CAPPluginReturnPromise),
+        CAPPluginMethod(name: "sendSections", returnType: CAPPluginReturnPromise),
         CAPPluginMethod(name: "wordTimings", returnType: CAPPluginReturnPromise),
         CAPPluginMethod(name: "setPowerPolicy", returnType: CAPPluginReturnPromise),
         CAPPluginMethod(name: "platformInfo", returnType: CAPPluginReturnPromise),
@@ -98,27 +99,65 @@ public class NarrateAudioPlugin: CAPPlugin, CAPBridgedPlugin {
 
     // MARK: Book
 
+    /// How the book will be spoken: `plan` of loadBook and setPlan.
+    private static func plan(_ o: JSObject?) -> NarrationEngine.PlanRequest? {
+        guard let o, let key = o["key"] as? String, let voice = o["voice"] as? String, let pace = o["pace"] as? JSObject,
+            let fixed = number(pace["fixed"]), let perToken = number(pace["perToken"]), let first = number(pace["first"])
+        else { return nil }
+        return NarrationEngine.PlanRequest(
+            key: key, voice: voice, sectionStarts: numbers(o["sectionStarts"] as? JSArray),
+            pace: SpeechPace(fixed: fixed, perToken: perToken, first: first),
+            sections: (o["sections"] as? JSArray ?? []).compactMap { $0 as? String })
+    }
+
+    private static func flags(_ values: JSArray?) -> [Bool] {
+        numbers(values).map { $0 != 0 }
+    }
+
     @objc func loadBook(_ call: CAPPluginCall) {
-        guard let bookId = call.getString("bookId"), let texts = call.getArray("texts", String.self) else {
-            call.reject("loadBook needs bookId and texts")
+        guard let bookId = call.getString("bookId"), let texts = call.getArray("texts", String.self), !texts.isEmpty,
+            let plan = Self.plan(call.getObject("plan"))
+        else {
+            call.reject("loadBook needs bookId, texts and plan")
             return
         }
         let request = NarrationEngine.LoadRequest(
             bookId: bookId,
             texts: texts,
-            cacheKeys: call.getArray("cacheKeys", String.self) ?? [],
-            pauses: Self.numbers(call.getArray("pausesMs")),
+            ends: Self.flags(call.getArray("blockEnds")),
+            headings: Self.flags(call.getArray("headings")),
             chapters: Self.numbers(call.getArray("chapters")),
             chapterTitles: call.getArray("chapterTitles", String.self) ?? [],
             title: call.getString("title") ?? "Narrate",
             author: call.getString("author"),
             startIndex: Int(Self.number(call.getValue("startIndex")) ?? 0),
             startUpdatedAt: Self.number(call.getValue("startUpdatedAt")) ?? 0,
-            voice: call.getString("voice") ?? VoiceModel.defaultVoice,
             rate: Float(Self.number(call.getValue("rate")) ?? 1),
-            volume: Float(Self.number(call.getValue("volume")) ?? 1)
+            volume: Float(Self.number(call.getValue("volume")) ?? 1),
+            plan: plan
         )
         onMain(call) { self.engine.load(request) }
+    }
+
+    /// Another voice, or other pronunciations, for the open book. Answers like loadBook.
+    @objc func setPlan(_ call: CAPPluginCall) {
+        guard let bookId = call.getString("bookId"), let plan = Self.plan(call.getObject("plan")) else {
+            call.reject("setPlan needs bookId and plan")
+            return
+        }
+        onMain(call) {
+            if self.engine.book?.id == bookId { self.engine.setPlan(plan) }
+            return self.engine.planReply()
+        }
+    }
+
+    /// More of the open book's plan. Answers with the sections still missing.
+    @objc func sendSections(_ call: CAPPluginCall) {
+        guard let bookId = call.getString("bookId"), let key = call.getString("planKey"), let sections = call.getArray("sections", String.self) else {
+            call.reject("sendSections needs bookId, planKey and sections")
+            return
+        }
+        onMain(call) { self.engine.receive(bookId: bookId, planKey: key, sections: sections) }
     }
 
     @objc func unloadBook(_ call: CAPPluginCall) {
@@ -169,14 +208,6 @@ public class NarrateAudioPlugin: CAPPlugin, CAPBridgedPlugin {
         let volume = Float(Self.number(call.getValue("volume")) ?? 1)
         onMain(call) {
             self.engine.setVolume(volume)
-            return nil
-        }
-    }
-
-    @objc func setVoice(_ call: CAPPluginCall) {
-        let voice = call.getString("voice") ?? VoiceModel.defaultVoice
-        onMain(call) {
-            self.engine.setVoice(voice)
             return nil
         }
     }
@@ -255,8 +286,13 @@ public class NarrateAudioPlugin: CAPPlugin, CAPBridgedPlugin {
     // MARK: One-off texts
 
     @objc func speak(_ call: CAPPluginCall) {
-        guard let text = call.getString("text"), !text.isEmpty else {
+        // One section of phonemes (JSON), like a book's; none: there is nothing to say.
+        guard let json = call.getString("section"), !json.isEmpty else {
             call.resolve(["completed": true])
+            return
+        }
+        guard let section = SpeechSection.decode(json) else {
+            call.reject("speak needs a section")
             return
         }
         let voice = call.getString("voice") ?? VoiceModel.defaultVoice
@@ -265,7 +301,7 @@ public class NarrateAudioPlugin: CAPPlugin, CAPBridgedPlugin {
         DispatchQueue.main.async {
             if let rate { self.engine.setRate(rate) }
             if let volume { self.engine.setVolume(volume) }
-            self.engine.speak(text: text, voice: voice) { done, error in
+            self.engine.speak(section, voice: voice) { done, error in
                 if let error {
                     call.reject(error)
                 } else {
@@ -291,23 +327,6 @@ public class NarrateAudioPlugin: CAPPlugin, CAPBridgedPlugin {
     @objc func diagnostics(_ call: CAPPluginCall) {
         onMain(call) {
             ["text": NativeLog.shared.report(context: self.engine.diagnosticsContext())]
-        }
-    }
-
-    // MARK: Pronunciation and word timing
-
-    /// Narrate's pronunciation dictionary: word (or reading token) → Misaki phonemes.
-    @objc func setLexicon(_ call: CAPPluginCall) {
-        var entries: [String: String] = [:]
-        for (word, value) in call.getObject("entries") ?? [:] {
-            if let ipa = value as? String, !word.isEmpty, !ipa.isEmpty { entries[word] = ipa }
-        }
-        DispatchQueue.main.async {
-            let model = NarrationEngine.shared.model
-            Task {
-                await model.setLexicon(entries)
-                call.resolve()
-            }
         }
     }
 
@@ -373,27 +392,28 @@ public class NarrateAudioPlugin: CAPPlugin, CAPBridgedPlugin {
         let requestedVoice = call.getString("voice")
         DispatchQueue.main.async {
             let engine = self.engine
-            let voice = requestedVoice.flatMap { VoiceModel.voices.contains($0) ? $0 : nil } ?? engine.currentVoice
-            let scope = engine.exportScope(id, voice: voice)
+            let voice = requestedVoice.flatMap { VoiceModel.isKnown($0) ? $0 : nil } ?? engine.currentVoice
             let request = BookPackage.ExportRequest(
-                bookId: id, voice: voice, title: title, author: author, bookJSON: bookJSON, extrasJSON: extras, hashes: scope.hashes,
-                sentences: scope.sentences, prepared: scope.prepared)
+                bookId: id, voice: voice, title: title, author: author, bookJSON: bookJSON, extrasJSON: extras)
             let store = engine.store
-            Task.detached(priority: .userInitiated) { [weak self] in
-                do {
-                    let result = try BookPackage.export(request, store: store) { done, total in
-                        DispatchQueue.main.async { self?.notifyListeners("export", data: ["bookId": id, "done": done, "total": total]) }
+            // Once the open book's plan is on disk.
+            engine.finishWriting {
+                Task.detached(priority: .userInitiated) {
+                    do {
+                        let result = try BookPackage.export(request, store: store) { done, total in
+                            DispatchQueue.main.async { self.notifyListeners("export", data: ["bookId": id, "done": done, "total": total]) }
+                        }
+                        var d: [String: Any] = [
+                            "path": result.url.path, "name": result.url.lastPathComponent, "bytes": result.bytes, "clips": result.clips,
+                            "voice": voice,
+                        ]
+                        if let s = result.sentences { d["sentences"] = s }
+                        if let p = result.prepared { d["prepared"] = p }
+                        call.resolve(d)
+                    } catch {
+                        NativeLog.shared.log("error", "Export failed: \(error.localizedDescription)")
+                        call.reject(error.localizedDescription)
                     }
-                    var d: [String: Any] = [
-                        "path": result.url.path, "name": result.url.lastPathComponent, "bytes": result.bytes, "clips": result.clips,
-                        "voice": voice,
-                    ]
-                    if let s = scope.sentences { d["sentences"] = s }
-                    if let p = scope.prepared { d["prepared"] = p }
-                    call.resolve(d)
-                } catch {
-                    NativeLog.shared.log("error", "Export failed: \(error.localizedDescription)")
-                    call.reject(error.localizedDescription)
                 }
             }
         }

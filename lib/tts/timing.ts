@@ -7,12 +7,14 @@
  *   - iPhone app: FluidAudio's `KokoroAneSynthesisResult.predictedDurations`
  *     (+ `inputIds`), saved next to each stored clip.
  *   - Browser: the timestamped Kokoro export returns `durations` next to the
- *     waveform; the voice worker passes them on.
+ *     waveform; the voice worker passes them on (./kokoro/speak-passage.ts).
  * Kokoro-FastAPI and hexgrad's own pipeline (`KPipeline.join_timestamps`) turn
  * the same numbers into word timestamps; this does the same, then lines the
- * phoneme words up with the words on the page (normalisation and the phonemizer
- * can merge or split words, e.g. espeak's "ʌvðə" for "of the", "1990" →
- * "nineteen ninety"), using a small dynamic-programming alignment.
+ * phoneme words up with the words on the page. Audio made from Narrate's own
+ * phonemes needs no guessing for that: `tokenTimes` in ./speech-plan.ts counts
+ * them off. The alignment here (small dynamic programming, for words that were
+ * merged or split, "1990" → "nineteen ninety") is the fallback when they don't
+ * add up.
  *
  * When a clip has no durations (made before this existed, or a voice that
  * doesn't report them), timings are estimated from how long each word should
@@ -29,12 +31,19 @@ const VOCAB_IDS = [
   136, 138, 139, 140, 142, 143, 147, 148, 156, 157, 158, 162, 164, 169, 171, 172, 173, 177,
 ];
 const VOCAB: Record<number, string> = {};
-[...VOCAB_CHARS].forEach((c, i) => (VOCAB[VOCAB_IDS[i]] = c));
+const TOKEN_OF = new Map<string, number>();
+[...VOCAB_CHARS].forEach((c, i) => {
+  VOCAB[VOCAB_IDS[i]] = c;
+  TOKEN_OF.set(c, VOCAB_IDS[i]);
+});
 /** Phoneme string → token ids (unknown characters are dropped, as Kokoro does). */
 export function encodePhonemes(phonemes: string): number[] {
-  const index: Record<string, number> = {};
-  for (const [id, c] of Object.entries(VOCAB)) index[c] = Number(id);
-  return [...phonemes].map((c) => index[c]).filter((x): x is number => x !== undefined);
+  const out: number[] = [];
+  for (const c of phonemes) {
+    const id = TOKEN_OF.get(c);
+    if (id !== undefined) out.push(id);
+  }
+  return out;
 }
 
 const BOUNDARY = 0; // BOS / EOS ("$")
@@ -57,7 +66,13 @@ export interface ClipTiming {
   v: 1;
   /** Sample rate of the stored clip. */
   sr: number;
+  /** Empty when the voice gave no durations (word times are then estimated). */
   parts: TimingPart[];
+  /** Samples of sound before it was compressed; the stored clip is a little longer. */
+  length?: number;
+  /** Near-silent samples at the start and end of that sound (taken off the pause around the clip). */
+  lead?: number;
+  tail?: number;
 }
 
 /** A word as the narrator said it: its phonemes and when (seconds into the clip). */

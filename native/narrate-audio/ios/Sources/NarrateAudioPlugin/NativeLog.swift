@@ -2,7 +2,7 @@ import Foundation
 
 /// The native half of Narrate's flight recorder: the last few hundred notable
 /// events (model loading, stalls, interruptions, errors) and the timing of the
-/// last generated sentences. Kept in memory and in a small file, so it survives a
+/// last generated passages. Kept in memory and in a small file, so it survives a
 /// crash. Settings → Voice → "Copy diagnostics" includes it. Thread-safe.
 final class NativeLog {
     static let shared = NativeLog()
@@ -16,7 +16,7 @@ final class NativeLog {
 
     private struct Stored: Codable {
         var events: [Event]
-        /// [epoch seconds, ms of work, ms of audio, characters]
+        /// [epoch seconds, ms of work, ms of audio, sounds]
         var synth: [[Double]]
     }
 
@@ -59,7 +59,7 @@ final class NativeLog {
         scheduleFlush(urgent: Self.urgent.contains(kind))
     }
 
-    /// Record how long one sentence took to generate.
+    /// Record how long one passage took to generate (`chars`: its sounds).
     func synth(ms: Double, audioMs: Double, chars: Int) {
         lock.lock()
         state.synth.append([Date().timeIntervalSince1970, ms.rounded(), audioMs.rounded(), Double(chars)])
@@ -114,7 +114,7 @@ final class NativeLog {
             let ms = snapshot.synth.map { $0[1] }.sorted()
             let speeds = snapshot.synth.map { $0[2] / max(1, $0[1]) }.sorted()
             lines.append(
-                "  Generation (last \(snapshot.synth.count) sentences): median \(Int(ms[ms.count / 2])) ms, slowest \(Int(ms.last ?? 0)) ms, median speed \(String(format: "%.1f", speeds[speeds.count / 2]))x real time"
+                "  Generation (last \(snapshot.synth.count) passages): median \(Int(ms[ms.count / 2])) ms, slowest \(Int(ms.last ?? 0)) ms, median speed \(String(format: "%.1f", speeds[speeds.count / 2]))x real time"
             )
         }
         lines.append("")

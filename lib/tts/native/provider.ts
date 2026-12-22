@@ -3,6 +3,7 @@
 import { DEFAULT_KOKORO_VOICE, KOKORO_VOICES } from "../kokoro/voices";
 import type { SpeakCallbacks, SpeakOptions, SpeechHandle, TTSProvider, Voice } from "../types";
 import { NarrateAudio } from "./bridge";
+import { textSection } from "./speech";
 
 /**
  * "Natural narrator" in the iPhone app: the same Kokoro voices, generated and
@@ -14,6 +15,8 @@ export class NativeNarratorProvider implements TTSProvider {
   readonly id = "kokoro" as const;
   readonly label = "Natural narrator";
   readonly wordTiming = "estimated" as const;
+  /** It takes text as written (with your pronunciations as `overrides`) and speaks it as it would in a book. */
+  readonly ownPhonemes = true;
 
   isSupported(): boolean {
     return true;
@@ -33,7 +36,12 @@ export class NativeNarratorProvider implements TTSProvider {
 
   speak(text: string, options: SpeakOptions, cb: SpeakCallbacks): SpeechHandle {
     let stopped = false;
-    NarrateAudio.speak({ text, voice: options.voiceId || DEFAULT_KOKORO_VOICE, rate: options.rate, volume: options.volume })
+    const voice = options.voiceId || DEFAULT_KOKORO_VOICE;
+    textSection(text, voice, options.overrides ?? [])
+      .then((section) => {
+        if (stopped || !section) return undefined;
+        return NarrateAudio.speak({ section, voice, rate: options.rate, volume: options.volume });
+      })
       .then(() => {
         if (!stopped) cb.onEnd?.();
       })

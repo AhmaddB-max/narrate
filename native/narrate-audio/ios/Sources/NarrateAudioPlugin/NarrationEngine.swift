@@ -3,9 +3,14 @@ import Foundation
 import UIKit
 
 /// Owns everything about the book being narrated in the iPhone app: which
-/// sentence is being heard, the playback queue, generating sentences ahead of the
+/// sentence is being heard, the playback queue, generating ahead of the
 /// listener (and the rest of the book, so it "saves itself"), the stored audio,
 /// the audio session and the lock screen.
+///
+/// Speech is made a passage at a time (two to five sentences in one go, so the melody
+/// carries over) and cut into sentences, which is what everything else counts in. The page
+/// plans the passages (lib/tts/native/speech.ts) and sends them section by section; they
+/// are kept with the audio (BookPlan), so a book needs the page only once.
 ///
 /// Energy (the same rules as the web player, lib/tts/power-policy.ts): generating
 /// is what costs battery and heat, so read-ahead works in bursts (fill to about
@@ -15,7 +20,7 @@ import UIKit
 ///
 /// The web page only sends commands and mirrors events. That matters because iOS
 /// suspends the page's JavaScript when the app is in the background or the screen
-/// is locked; this class keeps going regardless.
+/// is locked; this class keeps going regardless, as far as the book's plan has arrived.
 ///
 /// Use from the main thread only. Long work (the voice model, writing files) runs
 /// elsewhere and comes back here.
@@ -28,19 +33,19 @@ final class NarrationEngine {
 
     struct Book {
         let id: String
-        let texts: [String]
+        /// Recognise a sentence again after the book was edited.
         let hashes: [String]
-        /// Pause after each sentence, in ms at 1× (longer after headings and paragraphs).
-        let pauses: [Int]
+        /// The last sentence of a paragraph, and titles (for the lock-screen buttons and for starting).
+        let ends: [Bool]
+        let headings: [Bool]
+        /// Length of each sentence guessed from its text.
+        let guesses: [Double]
         let chapters: [Int]
         let chapterTitles: [String]
         let title: String
         let author: String?
         let signature: String
-        let unique: Set<String>
-        /// Estimated start time of each sentence at 1× (and the end, at `count`).
-        let starts: [Double]
-        var count: Int { texts.count }
+        var count: Int { hashes.count }
     }
 
     /// Events for the web page: (name, data).
@@ -67,13 +72,16 @@ final class NarrationEngine {
     private var wantsPlay = false
     private var pausedByInterruption = false
 
-    /// Sentences (by hash) stored for this book and voice.
-    private var known = Set<String>()
-    private var knownUnique = 0
-    /// Sentences the model couldn't speak (no speakable text, or failed twice): played as a short silence.
-    private var failed = Set<String>()
+    /// How the book is spoken in this voice, and what of it is ready.
+    private var audio: BookAudio?
+    /// The page has confirmed that a plan found on disk is still how it would speak the book.
+    private var planConfirmed = false
+    /// What is in the player's queue: when each word of a sentence is said.
+    private var queued: [Int: ClipTiming] = [:]
+    /// Times a passage failed, by its key: then its sentences are spoken one by one.
     private var failures: [String: Int] = [:]
-    private var consecutiveFailures = 0
+    /// The voice fails even at a word it can surely say: nothing is made until the listener presses play.
+    private var voiceBroken = false
     /// First sentence not yet handed to the player.
     private var nextToSchedule = 0
     /// Resume this many frames into the sentence at `index` (after an interruption).
@@ -81,8 +89,11 @@ final class NarrationEngine {
     private var framesIntoSentence: Int64 = 0
 
     private var generator: Task<Void, Never>?
-    private var inFlight: String?
-    private var autosaveCursor = 0
+    /// What the voice is making, and the way to stop it (when the listener jumps elsewhere).
+    private var inFlight: SpeechJob?
+    private var inFlightWork: Task<VoiceModel.Spoken, Error>?
+    private var lastAsk: TimeInterval = 0
+    private var codecChecks = 0
     private var modelInfo: VoiceModel.Info?
     private var modelLoadRequested = false
     private var asideTask: Task<Void, Never>?
@@ -150,10 +161,8 @@ final class NarrationEngine {
     private var prepareActivity: NSObjectProtocol?
     private var prepareStarted: Date?
     private var prepareStartDone = 0
-    /// Measured work per byte of sentence text (smoothed), for "time left".
-    private var secondsPerByte: Double?
-    /// Sentences (by hash) with nothing to say, stored as markers so they count as done.
-    private var skipped = Set<String>()
+    /// Measured work per second of speech (smoothed), for "time left".
+    private var workPerSecond: Double?
 
     /// Generating counts as foreground work: on the Mac the app is never really in the background.
     private var foreground: Bool { appActive || onMac }
@@ -257,12 +266,22 @@ final class NarrationEngine {
 
     // MARK: - Book
 
+    /// How the book will be spoken (`NativePlan` in lib/tts/native/speech.ts), with any sections ready now.
+    struct PlanRequest {
+        let key: String
+        let voice: String
+        let sectionStarts: [Int]
+        let pace: SpeechPace
+        /// JSON, see `SpeechSection`.
+        let sections: [String]
+    }
+
     struct LoadRequest {
         let bookId: String
+        /// The sentences as shown.
         let texts: [String]
-        /// Extra key per sentence for its stored audio ("" for none), see TextTools.clipHash.
-        let cacheKeys: [String]
-        let pauses: [Int]
+        let ends: [Bool]
+        let headings: [Bool]
         let chapters: [Int]
         let chapterTitles: [String]
         let title: String
@@ -270,60 +289,50 @@ final class NarrationEngine {
         let startIndex: Int
         /// When the page last saved its position (epoch ms); the newer of it and ours wins.
         let startUpdatedAt: Double
-        let voice: String
         let rate: Float
         let volume: Float
+        let plan: PlanRequest
     }
 
     func load(_ r: LoadRequest) -> [String: Any] {
-        let hashes = r.texts.indices.map { i in
-            TextTools.clipHash(r.texts[i], cacheKey: i < r.cacheKeys.count ? r.cacheKeys[i] : "")
-        }
+        let hashes = r.texts.map { TextTools.hash($0) }
         let signature = TextTools.hash(hashes.joined(separator: "|"))
         setRateValue(r.rate)
         setVolumeValue(r.volume)
         // The same book is already here (e.g. the page was reloaded while narration
         // kept playing): keep going, just report where we are.
         if let b = book, b.id == r.bookId, b.signature == signature {
-            if r.voice != voice { setVoice(r.voice) }
-            return snapshot()
+            setPlan(r.plan)
+            return planReply()
         }
+        savePosition()
+        savePlan()
         stopPlayback(newState: .idle)
-        var starts: [Double] = []
-        starts.reserveCapacity(r.texts.count + 1)
-        var t = 0.0
-        for (i, text) in r.texts.enumerated() {
-            starts.append(t)
-            t += TextTools.estimatedSeconds(text, pauseMs: i < r.pauses.count ? r.pauses[i] : 0)
-        }
-        starts.append(t)
+        let ends = r.texts.indices.map { $0 < r.ends.count && r.ends[$0] }
         let b = Book(
-            id: r.bookId, texts: r.texts, hashes: hashes,
-            pauses: r.texts.indices.map { $0 < r.pauses.count ? r.pauses[$0] : 0 },
+            id: r.bookId, hashes: hashes, ends: ends, headings: r.texts.indices.map { $0 < r.headings.count && r.headings[$0] },
+            guesses: r.texts.indices.map { TextTools.estimatedSeconds(r.texts[$0], endsBlock: ends[$0]) },
             chapters: r.texts.indices.map { $0 < r.chapters.count ? r.chapters[$0] : 0 },
-            chapterTitles: r.chapterTitles, title: r.title, author: r.author, signature: signature, unique: Set(hashes),
-            starts: starts)
+            chapterTitles: r.chapterTitles, title: r.title, author: r.author, signature: signature)
         book = b
-        voice = VoiceModel.voices.contains(r.voice) ? r.voice : VoiceModel.defaultVoice
-        failed.removeAll()
-        failures.removeAll()
-        consecutiveFailures = 0
         lastError = nil
-        reloadKnown()
         index = resolveStart(b, requested: r.startIndex, requestedAt: r.startUpdatedAt)
+        openPlan(r.plan, b)
         nextToSchedule = index
         resumeOffset = 0
-        autosaveCursor = index
+        framesIntoSentence = 0
         state = .idle
         refilling = true
-        NativeLog.shared.log("book-load", nil, ["sentences": b.count, "stored": knownUnique, "at": index])
+        let saved = audio?.savedCount ?? 0
+        NativeLog.shared.log(
+            "book-load", nil, ["sentences": b.count, "stored": saved, "at": index, "missingSections": audio?.plan.missing().count ?? -1])
         if preparing.contains(b.id) {
-            if knownUnique < b.unique.count {
+            if audio?.isFinished != true {
                 // "Prepare whole book now" was under way when the book was closed (or the app quit): carry on.
                 forcedSave.insert(b.id)
                 setAutosavePaused(b.id, false)
-                beginPrepareRun(b)
-                NativeLog.shared.log("prepare-resume", nil, ["done": knownUnique, "total": b.unique.count])
+                beginPrepareRun()
+                NativeLog.shared.log("prepare-resume", nil, ["done": saved, "total": b.count])
             } else {
                 preparing.remove(b.id)
                 persistPreparing()
@@ -334,18 +343,19 @@ final class NarrationEngine {
         updateNowPlaying(force: true)
         ensureGenerator()
         poke()
-        if !(modelInfo?.status == .ready) && (knownUnique < b.unique.count) { requestModel() }
+        if !(modelInfo?.status == .ready) && saved < b.count { requestModel() }
         emitOffline(force: true)
-        return snapshot()
+        clearOldAudio(b.id)
+        return planReply()
     }
 
     func unload() {
         savePosition()
+        savePlan()
         stopPlayback(newState: .idle)
         book = nil
-        known.removeAll()
-        skipped.removeAll()
-        knownUnique = 0
+        audio = nil
+        inFlightWork?.cancel()
         nowPlaying.clear()
         updatePrepareActivity()
         emitState()
@@ -355,6 +365,7 @@ final class NarrationEngine {
         wantsPlay = false
         pausedByInterruption = false
         player.reset()
+        queued.removeAll()
         state = newState
         stateChanged()
     }
@@ -366,6 +377,8 @@ final class NarrationEngine {
             let i = saved["i"] as? Int, let h = saved["h"] as? String, let t = saved["t"] as? Double
         else { return fallback }
         guard t * 1000 > requestedAt else { return fallback }
+        // Places saved before passages remember the sentence in another way: go by its number.
+        if saved["v"] == nil { return min(max(0, i), max(0, b.count - 1)) }
         if i >= 0, i < b.count, b.hashes[i] == h { return i }
         // The book was edited: look for the same sentence nearby, closest first.
         for distance in 1...300 {
@@ -380,25 +393,179 @@ final class NarrationEngine {
 
     private func savePosition() {
         guard let b = book, index >= 0, index < b.count else { return }
-        let place: [String: Any] = ["i": index, "h": b.hashes[index], "t": Date().timeIntervalSince1970]
+        let place: [String: Any] = ["i": index, "h": b.hashes[index], "t": Date().timeIntervalSince1970, "v": 2]
         UserDefaults.standard.set(place, forKey: positionKey(b.id))
     }
 
-    private func reloadKnown() {
+    // MARK: - How it's spoken
+
+    /// Start with a plan: the one stored for this book and voice if it is the same, and the audio stored for it.
+    private func openPlan(_ p: PlanRequest, _ b: Book) {
+        voice = VoiceModel.isKnown(p.voice) ? p.voice : VoiceModel.defaultVoice
+        failures.removeAll()
+        voiceBroken = false
+        var plan = store.readPlan(book: b.id, voice: voice)
+        if let found = plan, found.key != p.key || found.count != b.count || found.sectionStarts != p.sectionStarts { plan = nil }
+        planConfirmed = plan == nil
+        guard let use = plan ?? BookPlan(key: p.key, count: b.count, sectionStarts: p.sectionStarts) else {
+            audio = nil
+            NativeLog.shared.log("error", "The page sent a book plan that doesn't fit", ["sentences": b.count, "sections": p.sectionStarts.count])
+            return
+        }
+        audio = BookAudio(
+            plan: use, headings: b.headings, guesses: b.guesses, pace: p.pace, stored: store.playable(book: b.id, voice: voice))
+        addSections(p.sections)
+    }
+
+    /// Another voice, or other pronunciations: carry on from the sentence being heard. Everything
+    /// that sounds the same as before is found again; only the rest is made.
+    func setPlan(_ p: PlanRequest) {
         guard let b = book else { return }
-        known = store.knownHashes(book: b.id, voice: voice)
-        // Sentences with nothing to say (e.g. a lone dash), found earlier: played as a short silence.
-        skipped = store.skippedHashes(book: b.id, voice: voice).subtracting(known)
-        failed.formUnion(skipped)
-        knownUnique = b.unique.reduce(0) { $0 + (known.contains($1) || skipped.contains($1) ? 1 : 0) }
+        if let a = audio, a.plan.key == p.key, voice == p.voice {
+            addSections(p.sections)
+            planGrew()
+            return
+        }
+        let sameVoice = voice == p.voice
+        NativeLog.shared.log("plan", nil, ["voice": p.voice, "sameVoice": sameVoice])
+        savePlan()
+        swapAudio(keepSound: sameVoice) { self.openPlan(p, b) }
+        if audio?.isFinished != true { requestModel() }
+    }
+
+    /// Change what the queue is filled from, without losing the place. `keepSound`: when the
+    /// sentence being heard sounds the same in the new plan, go on in the middle of it.
+    private func swapAudio(keepSound: Bool, _ change: () -> Void) {
+        if let p = player.position(), p.index == index { framesIntoSentence = p.frames }
+        let old = audio
+        let before = old?.plan.clips(index).map { $0.key } ?? []
+        let wasPlaying = wantsPlay
+        change()
+        if keepSound, let old { audio?.takeMemory(from: old) }
+        let goOn = keepSound && !before.isEmpty && audio?.plan.clips(index).map { $0.key } == before
+        refilling = true
+        resetQueue(at: index, offset: goOn ? Int(framesIntoSentence) : 0)
+        if wasPlaying { play() }
+        planGrew()
+    }
+
+    /// Sections from the page (JSON). Returns true if any changed what we know.
+    @discardableResult
+    private func addSections(_ sections: [String]) -> Bool {
+        var changed = false
+        for json in sections {
+            guard let a = audio, let b = book else { break }
+            guard let s = SpeechSection.decode(json) else {
+                NativeLog.shared.log("error", "A section of the book couldn't be read", ["length": json.count])
+                continue
+            }
+            switch a.add(s) {
+            case .new:
+                changed = true
+            case .same:
+                planConfirmed = true
+            case .different:
+                // The stored plan was made by another build of the app that said this differently: start over.
+                NativeLog.shared.log("plan-outdated", nil, ["from": s.from])
+                guard let fresh = BookPlan(key: a.plan.key, count: b.count, sectionStarts: a.plan.sectionStarts) else { break }
+                _ = fresh.add(s)
+                planConfirmed = true
+                let next = BookAudio(plan: fresh, headings: b.headings, guesses: b.guesses, pace: a.pace, stored: a.stored)
+                swapAudio(keepSound: true) { self.audio = next }
+                changed = true
+            case .invalid:
+                NativeLog.shared.log("error", "A section of the book doesn't fit", ["from": s.from, "to": s.to])
+            }
+        }
+        return changed
+    }
+
+    /// From the page: more of the book's plan. Ignored when it's for another book, voice or pronunciation.
+    func receive(bookId: String, planKey: String, sections: [String]) -> [String: Any] {
+        guard let b = book, b.id == bookId, let a = audio, a.plan.key == planKey else { return ["missing": [Int]()] }
+        if addSections(sections) || a.plan.isComplete { planGrew() }
+        return ["missing": audio?.plan.missing(near: index) ?? []]
+    }
+
+    /// More of the book is known: go on with whatever was waiting for it.
+    private func planGrew() {
+        guard let b = book, let a = audio else { return }
+        poke()
+        if wantsPlay && state == .loading { feed() }
+        if a.plan.isComplete {
+            savePlan()
+            if planConfirmed { clearUnusedAudio(b, a) }
+            finishPreparingIfDone()
+        }
+        updatePrepareActivity()
+        updateNowPlaying(force: true)
+        emitOffline(force: a.plan.isComplete)
+    }
+
+    /// Keep the plan with the audio, so the page needn't make it again.
+    private func savePlan() {
+        guard let b = book, let plan = audio?.plan, plan.isDirty else { return }
+        plan.isDirty = false
+        let (id, v, content, store) = (b.id, voice, plan.forStoring, self.store)
+        writing.async {
+            if let data = content.encoded() { store.writePlan(data, book: id, voice: v) }
+        }
+    }
+
+    /// Files are written and cleared out one after another here, in the order asked for.
+    private let writing = DispatchQueue(label: "narrate.files", qos: .utility)
+    /// The plan whose left-over clips were cleared out last.
+    private var clearedFor = ""
+
+    private func clearUnusedAudio(_ b: Book, _ a: BookAudio) {
+        guard clearedFor != b.id + a.plan.key else { return }
+        clearedFor = b.id + a.plan.key
+        let (id, v, wanted, store) = (b.id, voice, a.plan.allKeys, self.store)
+        writing.async {
+            let n = store.removeUnused(book: id, voice: v, wanted: wanted)
+            if n > 0 { NativeLog.shared.log("clips-unused", nil, ["removed": n]) }
+        }
+    }
+
+    /// Audio made a sentence at a time, by versions before passages, can't be used any more.
+    private func clearOldAudio(_ id: String) {
+        let store = self.store
+        writing.async { [weak self] in
+            let n = store.removeAudioFromBeforePassages(book: id)
+            guard n > 0 else { return }
+            NativeLog.shared.log("clips-old", nil, ["removed": n])
+            DispatchQueue.main.async { self?.emit?("improved", ["bookId": id, "sentences": n]) }
+        }
+    }
+
+    /// Part of the book's plan hasn't arrived: ask the page (it answers while the app is open).
+    private func askForSections(force: Bool = false) {
+        guard let b = book, let a = audio, !a.plan.isComplete else { return }
+        let now = Date().timeIntervalSince1970
+        guard force || now - lastAsk > 2 else { return }
+        lastAsk = now
+        emit?("needSections", ["bookId": b.id, "planKey": a.plan.key, "missing": a.plan.missing(near: index)])
+    }
+
+    /// Answer to `loadBook` and `setPlan`: where we are, and which sections the page should send.
+    func planReply() -> [String: Any] {
+        var d = snapshot()
+        d["planKey"] = audio?.plan.key ?? ""
+        d["missing"] = audio?.plan.missing(near: index) ?? []
+        return d
     }
 
     /// Clips for this book were added from outside (an imported .narratebook): count them.
     func clipsImported(bookId: String, voice v: String) {
-        guard let b = book, b.id == bookId, v == voice else { return }
-        reloadKnown()
-        NativeLog.shared.log("clips-imported", nil, ["stored": knownUnique, "total": b.unique.count])
-        if knownUnique >= b.unique.count && wantsPlay { feed() }
+        guard let b = book, b.id == bookId, v == voice, let a = audio else { return }
+        if !a.plan.isComplete, let plan = store.readPlan(book: b.id, voice: v), plan.key == a.plan.key, plan.sectionStarts == a.plan.sectionStarts {
+            let next = BookAudio(plan: plan, headings: b.headings, guesses: b.guesses, pace: a.pace, stored: store.playable(book: b.id, voice: v))
+            swapAudio(keepSound: true) { self.audio = next }
+        } else {
+            a.setStored(store.playable(book: b.id, voice: v))
+        }
+        NativeLog.shared.log("clips-imported", nil, ["stored": audio?.savedCount ?? 0, "total": b.count])
+        if wantsPlay { feed() }
         poke()
         emitOffline(force: true)
     }
@@ -415,7 +582,7 @@ final class NarrationEngine {
         }
         wantsPlay = true
         lastError = nil
-        consecutiveFailures = 0
+        voiceBroken = false
         if modelInfo?.status == .error {
             // Pressing play is also "try again" after a failed download.
             modelLoadRequested = false
@@ -463,17 +630,19 @@ final class NarrationEngine {
 
     private func skipParagraph(forward: Bool) {
         guard let b = book else { return }
-        let target = forward ? TextTools.nextBlockStart(index, pauses: b.pauses) : TextTools.prevBlockStart(index, pauses: b.pauses)
+        let target = forward ? TextTools.nextBlockStart(index, ends: b.ends) : TextTools.prevBlockStart(index, ends: b.ends)
         seek(to: target, play: nil)
     }
 
     private func resetQueue(at i: Int, offset: Int = 0) {
         player.reset()
+        queued.removeAll()
         index = i
         nextToSchedule = i
         resumeOffset = offset
         framesIntoSentence = Int64(offset)
-        autosaveCursor = i
+        // Something else is being made: don't make the listener wait for it.
+        if let making = inFlight, let a = audio, !a.isReady(i), !making.covers(i) { inFlightWork?.cancel() }
         savePosition()
         emitProgress(force: true)
         poke()
@@ -523,22 +692,6 @@ final class NarrationEngine {
         player.setVolume(volume)
     }
 
-    func setVoice(_ v: String) {
-        let next = VoiceModel.voices.contains(v) ? v : VoiceModel.defaultVoice
-        guard next != voice else { return }
-        voice = next
-        failed.removeAll()
-        failures.removeAll()
-        reloadKnown()
-        NativeLog.shared.log("voice", next)
-        refilling = true
-        guard book != nil else { return }
-        let wasPlaying = wantsPlay
-        resetQueue(at: index)
-        if wasPlaying { play() }
-        emitOffline(force: true)
-    }
-
     func setRouting(_ r: VoiceModel.Routing) {
         Task { [weak self] in
             guard let self else { return }
@@ -571,7 +724,9 @@ final class NarrationEngine {
             index = nextToSchedule
             if state != .loading { NativeLog.shared.log("waiting", nil, ["at": index, "model": modelInfo?.status.rawValue ?? "?"]) }
             setState(.loading)
-            if modelInfo?.status == .error && !modelLoadRequested {
+            if voiceBroken {
+                fail("The narrator voice stopped working. Press play to try again.")
+            } else if modelInfo?.status == .error && !modelLoadRequested {
                 fail(modelInfo?.error ?? "The narrator voice couldn't load.")
             } else {
                 requestModel()
@@ -580,36 +735,61 @@ final class NarrationEngine {
     }
 
     private func feedQueueOnly() {
-        guard let b = book else { return }
+        guard let b = book, let a = audio else { return }
         while nextToSchedule < b.count && player.secondsQueuedAhead() < 60 {
             let i = nextToSchedule
-            let h = b.hashes[i]
-            let pauseFrames = Int(Double(b.pauses[i]) / 1000 * ClipStore.sampleRate)
-            if failed.contains(h) {
-                try? player.schedule(index: i, samples: [], pauseFrames: pauseFrames, store: store)
-                nextToSchedule += 1
-                continue
-            }
-            guard known.contains(h), let url = store.existing(book: b.id, voice: voice, hash: h) else { break }
+            guard a.isReady(i) else { break }
             do {
-                let samples = try store.readSamples(url)
-                let offset = (i == index) ? resumeOffset : 0
-                try player.schedule(index: i, samples: samples, pauseFrames: pauseFrames, offset: offset, store: store)
+                let pause = a.plan.pause(after: i)
+                if let clip = try clip(i, b, a) {
+                    let gap = Passages.gapMs(pause, tail: clip.tail, lead: lead(of: i + 1, b, a), sampleRate: clip.sampleRate)
+                    let offset = (i == index) ? resumeOffset : 0
+                    try player.schedule(index: i, samples: clip.samples, pauseFrames: Self.frames(gap), offset: offset, store: store)
+                    queued[i] = clip.timing
+                } else {
+                    // Nothing to say (or the voice couldn't): a short silence.
+                    try player.schedule(index: i, samples: [], pauseFrames: Self.frames(pause), store: store)
+                }
                 if i == index { resumeOffset = 0 }
                 nextToSchedule += 1
             } catch {
-                // A damaged file: forget it so it's made again.
+                // A damaged file: it's forgotten and made again.
                 NativeLog.shared.log("error", "A stored sentence couldn't be read; making it again", ["at": i, "error": error.localizedDescription])
-                store.remove(url)
-                known.remove(h)
-                knownUnique = max(0, knownUnique - 1)
+                for r in a.plan.clips(i) where a.stored.contains(r.key) {
+                    store.remove(book: b.id, voice: voice, key: r.key)
+                    a.forget(r.key)
+                }
+                poke()
                 break
             }
         }
     }
 
+    private static func frames(_ ms: Int) -> Int { Int(Double(ms) / 1000 * ClipStore.sampleRate) }
+
+    /// A sentence's sound, from memory or disk (nil: there is nothing to hear).
+    private func clip(_ i: Int, _ b: Book, _ a: BookAudio) throws -> SentenceClip? {
+        var parts: [SentenceClip] = []
+        for r in a.plan.clips(i) {
+            if let c = a.remembered(r.key) {
+                parts.append(c)
+            } else if a.stored.contains(r.key) {
+                parts.append(try store.read(book: b.id, voice: voice, key: r.key))
+            }
+        }
+        return Passages.join(parts)
+    }
+
+    /// Quiet at the start of a sentence's sound (nil: not made yet, or nothing to hear).
+    private func lead(of i: Int, _ b: Book, _ a: BookAudio) -> Int? {
+        guard let r = a.plan.clips(i).first else { return nil }
+        if let c = a.remembered(r.key) { return c.lead }
+        return a.stored.contains(r.key) ? store.timing(book: b.id, voice: voice, key: r.key)?.lead : nil
+    }
+
     private func itemFinished(_ i: Int) {
         guard let b = book else { return }
+        queued[i] = nil
         if player.items.isEmpty {
             if nextToSchedule >= b.count {
                 finish()
@@ -647,7 +827,7 @@ final class NarrationEngine {
 
     // MARK: - Generating ahead ("saves itself")
 
-    /// One loop makes every sentence, one at a time. When there's nothing to do it sleeps
+    /// One loop makes every passage, one at a time. When there's nothing to do it sleeps
     /// until something changes (`poke()`): no polling while the read-ahead rests.
     private func ensureGenerator() {
         guard generator == nil else { return }
@@ -689,8 +869,8 @@ final class NarrationEngine {
 
     /// Counters, and a rest before the next sentence when the device is warm.
     private func generated(_ job: Job, seconds: Double) {
-        let bytes = Double(max(1, job.text.utf8.count))
-        secondsPerByte = secondsPerByte.map { $0 * 0.9 + (seconds / bytes) * 0.1 } ?? seconds / bytes
+        let work = seconds / max(0.5, job.speech.passage.seconds)
+        workPerSecond = workPerSecond.map { $0 * 0.9 + work * 0.1 } ?? work
         if job.ahead {
             aheadWork += seconds
             aheadCount += 1
@@ -707,18 +887,19 @@ final class NarrationEngine {
         var factor = targets().restFactor
         // Saving the rest of the book while merely warm: let the chip breathe between sentences.
         if !job.ahead && thermal == .fair { factor = max(factor, 0.5) }
-        restUntil = factor > 0 && !job.urgent ? Date().addingTimeInterval(min(8, seconds * factor)) : nil
+        restUntil = factor > 0 && !job.urgent ? Date().addingTimeInterval(min(20, seconds * factor)) : nil
     }
 
     private struct Job {
-        let index: Int
-        let hash: String
-        let text: String
+        let speech: SpeechJob
         let bookId: String
         let voice: String
         let ahead: Bool
         /// Needed to keep playing now: never waits for a rest.
-        var urgent: Bool = false
+        let urgent: Bool
+        /// It failed before: speak its sentences one by one.
+        let apart: Bool
+        var index: Int { speech.index }
     }
 
     private func autosavePaused(_ id: String) -> Bool {
@@ -732,7 +913,8 @@ final class NarrationEngine {
     }
 
     /// What to generate next:
-    ///  0. the sentence about to play, at once (whatever else is going on);
+    ///  0. the sentence about to play, at once (whatever else is going on). When nothing can be
+    ///     heard yet, only a short first piece of its passage, so sound starts soon;
     ///  1. read-ahead in bursts: fill to the high-water mark, then nothing until what's
     ///     ready drops below the low-water mark (only while the listener wants sound;
     ///     paused, just the next sentence is kept ready so play starts at once);
@@ -740,24 +922,27 @@ final class NarrationEngine {
     ///     only while charging, never in Low Power Mode or when the iPhone is hot),
     ///     from the listener's place onwards and then from the start.
     private func nextJob() -> Job? {
-        guard let b = book, b.count > 0 else { return nil }
+        guard let b = book, let a = audio, b.count > 0 else { return nil }
         guard modelInfo?.status == .ready else { return nil }
         if backgroundBlocked && !foreground { return nil }
-        if consecutiveFailures >= 6 { return nil }
-        func job(_ i: Int, ahead: Bool, urgent: Bool = false) -> Job {
-            Job(index: i, hash: b.hashes[i], text: b.texts[i], bookId: b.id, voice: voice, ahead: ahead, urgent: urgent)
-        }
-        func needs(_ i: Int) -> Bool {
-            let h = b.hashes[i]
-            return !known.contains(h) && !failed.contains(h) && h != inFlight
+        if voiceBroken { return nil }
+        func job(_ s: SpeechJob, ahead: Bool, urgent: Bool = false) -> Job {
+            Job(speech: s, bookId: b.id, voice: voice, ahead: ahead, urgent: urgent, apart: (failures[s.passage.key] ?? 0) >= 2)
         }
         let t = targets()
         let start = min(max(0, index), b.count - 1)
-        let ready = bufferedAhead(b, from: start, limit: t.high + 30)
+        let ready = a.buffered(from: start, limit: t.high + 30, rate: Double(rate))
+        if let m = ready.missing, !a.plan.knows(m), wantsPlay || m == start { askForSections() }
 
         // 0. The sentence about to play.
-        if let m = ready.missing, needs(m), state == .loading || ready.seconds < 20 || !wantsPlay {
-            if wantsPlay || m <= start + 1 { return job(m, ahead: true, urgent: wantsPlay) }
+        if let m = ready.missing, state == .loading || ready.seconds < 20 || !wantsPlay, wantsPlay || m == start {
+            if let full = a.job(for: m, quick: false) {
+                // A short piece first when nothing can be heard yet, or when what's playing would end
+                // before the whole passage is made.
+                let left = min(ready.seconds, player.secondsQueuedAhead() / Double(rate))
+                let quick = state != .playing || full.passage.seconds * (workPerSecond ?? 0.2) > left
+                return job(quick ? a.job(for: m, quick: true) ?? full : full, ahead: true, urgent: wantsPlay)
+            }
         }
 
         // 1. Read-ahead, in bursts (only while listening).
@@ -773,43 +958,12 @@ final class NarrationEngine {
                 lastBurst = "refill at \(Self.secs(ready.seconds)) s"
                 NativeLog.shared.log("readahead-refill", nil, ["buffer": Self.secs(ready.seconds), "low": Int(t.low), "at": index])
             }
-            if refilling, let m = ready.missing {
-                let from = b.starts[start]
-                var i = m
-                while i < b.count && (b.starts[i] - from) / Double(rate) < t.high {
-                    if needs(i) { return job(i, ahead: true) }
-                    i += 1
-                }
-            }
+            if refilling, let m = ready.missing, let s = a.job(for: m, quick: false) { return job(s, ahead: true) }
         }
 
         // 2. The rest of the book, only when it's cheap (and never mid-burst).
-        if wantsPlay && refilling && ready.missing != nil { return nil }
-        guard saveHold(b.id) == nil, knownUnique < b.unique.count else { return nil }
-        if autosaveCursor < start { autosaveCursor = start }
-        while autosaveCursor < b.count {
-            if needs(autosaveCursor) { return job(autosaveCursor, ahead: false) }
-            autosaveCursor += 1
-        }
-        for k in 0..<min(index, b.count) where needs(k) {
-            return job(k, ahead: false)
-        }
-        return nil
-    }
-
-    /// Listening time (seconds at the current speed, estimated from the text) ready from
-    /// sentence `from` on, and the first sentence that isn't ready (nil: ready to the end).
-    private func bufferedAhead(_ b: Book, from: Int, limit: Double) -> (seconds: Double, missing: Int?) {
-        let speed = Double(max(0.25, rate))
-        var i = from
-        while i < b.count {
-            let h = b.hashes[i]
-            let secs = (b.starts[i] - b.starts[from]) / speed
-            if !(known.contains(h) || failed.contains(h)) { return (secs, i) }
-            if secs > limit { return (secs, nil) }
-            i += 1
-        }
-        return (.infinity, nil)
+        guard saveHold(b.id) == nil, let s = a.nextToSave(from: start) else { return nil }
+        return job(s, ahead: false)
     }
 
     /// How much to keep ready, given Low Power Mode and heat (same numbers as the web's power-policy.ts).
@@ -889,34 +1043,49 @@ final class NarrationEngine {
     /// off the main thread), so every change to this object happens on the main thread.
     @MainActor
     private func generate(_ job: Job) async {
-        inFlight = job.hash
-        defer { inFlight = nil }
+        let model = self.model
         let store = self.store
+        let processorOnly = !foreground && backgroundOnProcessor
+        let work = Task { try await model.speak(job.speech.passage, voice: job.voice, processorOnly: processorOnly, apart: job.apart) }
+        inFlight = job.speech
+        inFlightWork = work
+        defer {
+            inFlight = nil
+            inFlightWork = nil
+        }
+        let keys = job.speech.keys
         do {
-            let clip = try await model.synthesize(text: job.text, voice: job.voice, processorOnly: !foreground && backgroundOnProcessor)
-            let samples = clip.samples
-            let timing = clip.timing
-            guard book?.id == job.bookId, voice == job.voice else { return }
-            if samples.isEmpty {
-                failed.insert(job.hash)
-                // Remembered (and sent with the book), so it counts as done and is never tried again.
-                store.markSkipped(book: job.bookId, voice: job.voice, hash: job.hash)
-                if skipped.insert(job.hash).inserted, !known.contains(job.hash), book?.unique.contains(job.hash) == true { knownUnique += 1 }
-                NativeLog.shared.log("unspeakable", nil, ["at": job.index, "chars": job.text.count])
-            } else {
-                let (bookId, voice, hash) = (job.bookId, job.voice, job.hash)
-                _ = try await Task.detached(priority: .userInitiated) {
-                    // Timings first: once the audio exists, the page may ask for them.
-                    if let timing { store.writeTiming(timing, book: bookId, voice: voice, hash: hash) }
-                    try store.write(samples: samples, book: bookId, voice: voice, hash: hash)
-                }.value
-                guard book?.id == job.bookId, self.voice == job.voice else { return }
-                if known.insert(job.hash).inserted, book?.unique.contains(job.hash) == true { knownUnique += 1 }
+            let spoken = try await work.value
+            guard let b = book, b.id == job.bookId, voice == job.voice else { return }
+            if let why = spoken.apart { NativeLog.shared.log("one-by-one", why, ["at": job.index, "sentences": keys.count]) }
+            var made: [(key: String, clip: SentenceClip)] = []
+            for (key, clip) in zip(keys, spoken.clips) {
+                if let clip {
+                    made.append((key, clip))
+                } else {
+                    audio?.markFailed(key)
+                    NativeLog.shared.log("error", "A sentence couldn't be spoken; a short silence instead", ["clip": key, "at": job.index])
+                }
             }
-            consecutiveFailures = 0
-            failures[job.hash] = nil
-            clipReady(job.index)
+            if job.speech.store {
+                let (bookId, voice, clips) = (job.bookId, job.voice, made)
+                try await Task.detached(priority: .userInitiated) {
+                    for m in clips { try store.write(m.clip, book: bookId, voice: voice, key: m.key) }
+                }.value
+                if codecChecks < 3, let m = clips.first {
+                    codecChecks += 1
+                    writing.async { store.checkCodec(m.clip, book: bookId, voice: voice, key: m.key) }
+                }
+                guard book?.id == job.bookId, self.voice == job.voice else { return }
+                audio?.markStored(made.map { $0.key })
+            } else {
+                for m in made { audio?.remember(m.clip, as: m.key) }
+            }
+            failures[job.speech.passage.key] = nil
+            if wantsPlay && (state == .loading || player.secondsQueuedAhead() < 60) { feed() }
+            emitOffline(force: false)
         } catch is CancellationError {
+            // The listener went elsewhere (or the model was reloaded): what's needed now comes next.
             return
         } catch {
             let message = VoiceModel.describe(error)
@@ -933,22 +1102,25 @@ final class NarrationEngine {
                 }
                 return
             }
-            consecutiveFailures += 1
-            let n = (failures[job.hash] ?? 0) + 1
-            failures[job.hash] = n
-            NativeLog.shared.log("error", "Sentence failed: \(message)", ["at": job.index, "chars": job.text.count, "try": n])
-            if n >= 2 { failed.insert(job.hash) }
-            if consecutiveFailures >= 6 {
-                NativeLog.shared.log("model-error", "Several sentences in a row failed; stopping generation")
-                if wantsPlay && player.items.isEmpty { fail("The narrator voice stopped working. Press play to try again.") }
+            // Twice in one go, then twice sentence by sentence.
+            let n = (failures[job.speech.passage.key] ?? 0) + 1
+            failures[job.speech.passage.key] = n
+            NativeLog.shared.log("error", "Passage failed: \(message)", ["at": job.index, "sounds": job.speech.passage.tokens, "try": n])
+            if n >= 4 {
+                // Is it this text, or the voice? Text is only passed over when the voice works.
+                let works = await model.canSpeak()
+                guard book?.id == job.bookId, voice == job.voice else { return }
+                failures[job.speech.passage.key] = nil
+                if works {
+                    for key in keys { audio?.markFailed(key) }
+                    NativeLog.shared.log("error", "A passage couldn't be spoken; a short silence instead", ["at": job.index, "sentences": keys.count])
+                } else {
+                    voiceBroken = true
+                    NativeLog.shared.log("model-error", "The voice doesn't work any more; stopping generation")
+                }
             }
             if wantsPlay && player.items.isEmpty { feed() }
         }
-    }
-
-    private func clipReady(_ i: Int) {
-        if wantsPlay && (state == .loading || player.secondsQueuedAhead() < 60) { feed() }
-        emitOffline(force: false)
     }
 
     private func requestModel() {
@@ -985,7 +1157,7 @@ final class NarrationEngine {
         modelInfo = info
         emit?("model", Self.modelDict(info))
         if info.status == .ready {
-            consecutiveFailures = 0
+            voiceBroken = false
             poke()
             if wantsPlay { feed() }
         } else if info.status == .error {
@@ -1016,37 +1188,28 @@ final class NarrationEngine {
             ]
         }
         let paused = autosavePaused(id)
-        let complete = knownUnique >= b.unique.count
+        let saved = audio?.savedCount ?? 0
+        let complete = saved >= b.count
         let hold = saveHold(id)
         let running = !paused && !complete && hold == nil && modelInfo?.status != .error
         var d: [String: Any] = [
-            "bookId": id, "done": knownUnique, "total": b.unique.count, "running": running, "paused": paused, "voice": voice,
+            "bookId": id, "done": saved, "total": b.count, "running": running, "paused": paused, "voice": voice,
         ]
         if let hold, hold != "paused", !complete { d["held"] = hold }
         if preparing.contains(id) && !complete {
             d["preparing"] = true
-            // Time left from the measured speed of this device (seconds of work per byte of text).
-            if let spb = secondsPerByte { d["etaSeconds"] = (Double(remainingBytes(b)) * spb).rounded() }
+            // Time left from the measured speed of this device (seconds of work per second of speech).
+            if let w = workPerSecond, let a = audio { d["etaSeconds"] = (a.secondsToMake * w).rounded() }
             if let started = prepareStarted {
-                d["preparedThisRun"] = max(0, knownUnique - prepareStartDone)
+                d["preparedThisRun"] = max(0, saved - prepareStartDone)
                 d["elapsedSeconds"] = Date().timeIntervalSince(started).rounded()
             }
         }
         return d
     }
 
-    /// Text still to generate (bytes of the sentences not stored yet), for "time left".
-    private func remainingBytes(_ b: Book) -> Int {
-        var seen = Set<String>()
-        var n = 0
-        for (i, h) in b.hashes.enumerated() where !known.contains(h) && !failed.contains(h) && seen.insert(h).inserted {
-            n += b.texts[i].utf8.count
-        }
-        return n
-    }
-
     /// "Prepare whole book now" (the Mac): generate every sentence at full speed. The book
-    /// must be open (it's generated from the text the page sent); it carries on if reopened.
+    /// must be open (it's made from the plan the page sent); it carries on if reopened.
     func prepareBook(_ id: String) {
         preparing.insert(id)
         persistPreparing()
@@ -1056,10 +1219,10 @@ final class NarrationEngine {
             "prepare-start", nil,
             ["onMac": onMac, "loaded": book?.id == id, "charging": charging, "lowPower": lowPower, "thermal": Self.thermalName(thermal)])
         if let b = book, b.id == id {
-            consecutiveFailures = 0
+            voiceBroken = false
             backgroundBlocked = false
             restUntil = nil
-            beginPrepareRun(b)
+            beginPrepareRun()
             requestModel()
             ensureGenerator()
             poke()
@@ -1074,14 +1237,14 @@ final class NarrationEngine {
         persistPreparing()
         setAutosavePaused(id, true)
         forcedSave.remove(id)
-        if was { NativeLog.shared.log("prepare-stop", nil, ["done": book?.id == id ? knownUnique : -1]) }
+        if was { NativeLog.shared.log("prepare-stop", nil, ["done": book?.id == id ? audio?.savedCount ?? 0 : -1]) }
         updatePrepareActivity()
         emitOffline(force: true)
     }
 
-    private func beginPrepareRun(_ b: Book) {
+    private func beginPrepareRun() {
         prepareStarted = Date()
-        prepareStartDone = knownUnique
+        prepareStartDone = audio?.savedCount ?? 0
     }
 
     private func persistPreparing() {
@@ -1090,12 +1253,12 @@ final class NarrationEngine {
 
     /// Every sentence is stored: preparing is finished.
     private func finishPreparingIfDone() {
-        guard let b = book, preparing.contains(b.id), knownUnique >= b.unique.count else { return }
+        guard let b = book, preparing.contains(b.id), let a = audio, a.isFinished else { return }
         preparing.remove(b.id)
         persistPreparing()
         let minutes = prepareStarted.map { Date().timeIntervalSince($0) / 60 } ?? 0
         NativeLog.shared.log(
-            "prepare-done", nil, ["sentences": b.unique.count, "minutes": String(format: "%.1f", minutes), "speed": modelInfo?.speed ?? 0])
+            "prepare-done", nil, ["sentences": a.savedCount, "of": b.count, "minutes": String(format: "%.1f", minutes), "speed": modelInfo?.speed ?? 0])
         prepareStarted = nil
         updatePrepareActivity()
         emitOffline(force: true)
@@ -1106,7 +1269,7 @@ final class NarrationEngine {
     private func updatePrepareActivity() {
         let want: Bool = {
             guard let b = book, preparing.contains(b.id) else { return false }
-            return knownUnique < b.unique.count
+            return audio?.isFinished != true
         }()
         if want, prepareActivity == nil {
             prepareActivity = ProcessInfo.processInfo.beginActivity(options: [.userInitiated], reason: "Preparing a book for offline listening")
@@ -1116,11 +1279,10 @@ final class NarrationEngine {
         }
     }
 
-    /// What "Send to iPhone" packs for a book: its current sentences when it's open in this
-    /// voice (nil: every clip stored for it), and how much of it is prepared.
-    func exportScope(_ id: String, voice v: String) -> (hashes: Set<String>?, sentences: Int?, prepared: Int?) {
-        guard let b = book, b.id == id, v == voice else { return (nil, nil, nil) }
-        return (b.unique, b.unique.count, knownUnique)
+    /// Before "Send to iPhone": have the plan of the open book on disk.
+    func finishWriting(_ done: @escaping () -> Void) {
+        savePlan()
+        writing.async(execute: done)
     }
 
     var currentVoice: String { voice }
@@ -1133,7 +1295,7 @@ final class NarrationEngine {
             NativeLog.shared.log("autosave-forced", nil, ["setting": backgroundSave.rawValue, "charging": charging])
         }
         if book?.id == id {
-            consecutiveFailures = 0
+            voiceBroken = false
             backgroundBlocked = false
             requestModel()
             ensureGenerator()
@@ -1151,43 +1313,53 @@ final class NarrationEngine {
     func deleteBook(_ id: String) {
         if preparing.remove(id) != nil { persistPreparing() }
         if book?.id == id { unload() }
-        store.deleteBook(id)
+        let store = self.store
+        writing.async { store.deleteBook(id) }  // after anything still being written for it
         UserDefaults.standard.removeObject(forKey: positionKey(id))
         setAutosavePaused(id, false)
     }
 
     // MARK: - Word timings
 
-    /// The word timing data stored with a sentence's audio (Kokoro's phoneme durations, see
-    /// VoiceModel.Synthesized), for the page's word-by-word highlight. Null until generated,
-    /// and for audio made before timings were stored.
-    func wordTimings(bookId: String, index: Int) -> [String: Any] {
-        guard let b = book, b.id == bookId, index >= 0, index < b.count,
-            let data = store.timing(book: b.id, voice: voice, hash: b.hashes[index]),
-            let json = try? JSONSerialization.jsonObject(with: data) as? [String: Any]
+    /// When each word of a sentence is said (Kokoro's phoneme durations), for the page's
+    /// word-by-word highlight: of the sound that's in the player's queue, or else of what's
+    /// ready. `seconds` is that sound's length, so the page notices when it was made again.
+    func wordTimings(bookId: String, index i: Int) -> [String: Any] {
+        guard let b = book, b.id == bookId, let a = audio, i >= 0, i < b.count, a.isReady(i),
+            let t = queued[i] ?? (try? clip(i, b, a))?.timing
         else { return ["timing": NSNull()] }
-        return ["timing": json]
+        let seconds = Double(t.length) / Double(max(1, t.sr))
+        guard !t.parts.isEmpty else { return ["timing": NSNull(), "seconds": seconds] }
+        let parts: [[String: Any]] = t.parts.map { ["at": $0.at, "spf": $0.spf, "ids": $0.ids, "dur": $0.dur] }
+        return ["timing": ["v": 1, "sr": t.sr, "parts": parts] as [String: Any], "seconds": seconds]
     }
 
     // MARK: - One-off texts (voice samples, explanations read aloud)
 
-    func speak(text: String, voice v: String, completion: @escaping (Bool, String?) -> Void) {
+    func speak(_ section: SpeechSection, voice v: String, completion: @escaping (Bool, String?) -> Void) {
         stopSpeaking()
         pendingAside = completion
-        let chosen = VoiceModel.voices.contains(v) ? v : VoiceModel.defaultVoice
+        let chosen = VoiceModel.isKnown(v) ? v : VoiceModel.defaultVoice
         asideTask = Task { @MainActor [weak self] in
             guard let self else { return }
             do {
-                let samples = try await self.model.synthesize(text: text, voice: chosen).samples
-                if Task.isCancelled { return }
-                self.activateSession()
-                try self.player.startEngine()
-                try self.player.playAside(samples: samples, store: self.store) { [weak self] done in
-                    self?.finishAside(done, nil)
+                self.player.beginAside()
+                // Heard as soon as its first passage is made; the rest is added while it plays.
+                for (k, passage) in section.passages.enumerated() {
+                    let clips = try await self.model.speak(passage, voice: chosen).clips.compactMap { $0 }
+                    if Task.isCancelled { return }
+                    let last = k == section.passages.count - 1
+                    self.activateSession()
+                    try self.player.startEngine()
+                    try self.player.addAside(
+                        samples: section.assemble(clips), pauseFrames: last ? 1200 : Self.frames(section.gap(after: passage, clips)),
+                        store: self.store, whenHeard: last ? { [weak self] in self?.finishAside(true, nil) } : nil)
                 }
+                if section.passages.isEmpty { self.finishAside(true, nil) }
             } catch is CancellationError {
                 return
             } catch {
+                self.player.stopAside()
                 self.finishAside(false, VoiceModel.describe(error))
             }
         }
@@ -1276,11 +1448,13 @@ final class NarrationEngine {
         emitProgress(force: true)
         if let info = modelInfo { emit?("model", Self.modelDict(info)) }
         emitOffline(force: true)
+        askForSections(force: true)
     }
 
     private func resignedActive() {
         appActive = false
         savePosition()
+        savePlan()
         NativeLog.shared.flush()
     }
 
@@ -1392,7 +1566,7 @@ final class NarrationEngine {
     }
 
     private func updateNowPlaying(force: Bool) {
-        guard let b = book, b.count > 0 else { return }
+        guard let b = book, b.count > 0, let starts = audio?.starts, starts.count == b.count + 1 else { return }
         lastNowPlayingUpdate = Date().timeIntervalSince1970
         let i = min(max(0, index), b.count - 1)
         let chapter = b.chapters[i]
@@ -1401,8 +1575,8 @@ final class NarrationEngine {
         var last = i
         while last < b.count - 1 && b.chapters[last + 1] == chapter { last += 1 }
         let into = Double(framesIntoSentence) / ClipStore.sampleRate
-        let elapsed = b.starts[i] - b.starts[first] + (state == .playing ? into : 0)
-        let duration = b.starts[last + 1] - b.starts[first]
+        let elapsed = starts[i] - starts[first] + (state == .playing ? into : 0)
+        let duration = starts[last + 1] - starts[first]
         nowPlaying.update(
             bookTitle: b.title, chapterTitle: chapter < b.chapterTitles.count ? b.chapterTitles[chapter] : nil, author: b.author,
             elapsed: elapsed, duration: duration, rate: rate, playing: state == .playing)
@@ -1423,8 +1597,8 @@ final class NarrationEngine {
         let perMinute = minutes > 0.05 ? String(format: "%.1f", work / minutes) : "n/a"
         let aheadPerMinute = minutes > 0.05 ? String(format: "%.1f", aheadWork / minutes) : "n/a"
         var readyText = "-"
-        if let b = book, b.count > 0 {
-            let ready = bufferedAhead(b, from: min(max(0, index), b.count - 1), limit: 3600)
+        if let b = book, let a = audio, b.count > 0 {
+            let ready = a.buffered(from: min(max(0, index), b.count - 1), limit: 3600, rate: Double(rate))
             readyText = ready.seconds.isFinite ? "\(Self.secs(ready.seconds)) s" : "to the end"
         }
         let t = targets()
@@ -1435,23 +1609,24 @@ final class NarrationEngine {
         let savingText = String(format: "%.0f", backgroundWork)
         let minutesText = String(format: "%.1f", minutes)
         return [
-            "energy": "generation \(workText) s (read-ahead \(aheadText) s / \(aheadCount) sentences, saving \(savingText) s / \(backgroundCount)) for \(minutesText) min of listening: \(perMinute) s per listening minute (read-ahead only \(aheadPerMinute))",
+            "energy": "generation \(workText) s (read-ahead \(aheadText) s / \(aheadCount) passages, saving \(savingText) s / \(backgroundCount)) for \(minutesText) min of listening: \(perMinute) s per listening minute (read-ahead only \(aheadPerMinute))",
             "readAhead": "\(phase), ready \(readyText), target \(Int(t.high))/\(Int(t.low)) s, \(refills) refills / \(fulls) fulls, last \(lastBurst)",
             "power": "charging \(charging), low power \(lowPower), thermal \(Self.thermalName(thermal)), background save \(backgroundSave.rawValue), saving held: \(held)",
             "mac": onMac ? "yes (Designed for iPhone)" : "no",
-            "preparing": book.map { preparing.contains($0.id) ? "yes, \(knownUnique)/\($0.unique.count)" : "no" } ?? "no",
+            "preparing": book.map { preparing.contains($0.id) ? "yes, \(audio?.savedCount ?? 0)/\($0.count)" : "no" } ?? "no",
             "modelLoads": modelInfo?.loads ?? 0,
             "state": state.rawValue,
             "at": "\(index)/\(book?.count ?? 0)",
             "voice": voice,
             "rate": rate,
-            "stored": "\(knownUnique)/\(book?.unique.count ?? 0)",
+            "stored": "\(audio?.savedCount ?? 0)/\(book?.count ?? 0)",
+            "plan": audio.map { "\($0.plan.sections.count - $0.plan.missing().count)/\($0.plan.sections.count) sections, \($0.plan.key.prefix(40))" } ?? "none",
             "queuedSeconds": Int(player.secondsQueuedAhead()),
             "model": modelInfo.map { "\($0.status.rawValue) \($0.routing.rawValue) speed \(String(format: "%.1f", $0.speed ?? 0))x" } ?? "not loaded",
             "appActive": appActive,
             "backgroundBlocked": backgroundBlocked,
             "backgroundOnProcessor": backgroundOnProcessor,
-            "failedSentences": failed.count,
+            "failedClips": audio?.failed.count ?? 0,
             "route": AVAudioSession.sharedInstance().currentRoute.outputs.map { $0.portType.rawValue }.joined(separator: ","),
         ]
     }

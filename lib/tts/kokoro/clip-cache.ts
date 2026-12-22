@@ -1,12 +1,17 @@
 "use client";
 
-import { createStore, del, delMany, get, keys, set, type UseStore } from "idb-keyval";
+import { createStore, del, delMany, get, keys, setMany, type UseStore } from "idb-keyval";
 import { isClipTiming, type ClipTiming } from "../timing";
 
 /**
  * Stored narration: one compressed clip per sentence, kept in IndexedDB.
- * Key: "<bookId>|<voice>|<hash of the sentence text>", so editing a sentence
- * naturally produces a new clip, and removing a book removes its audio.
+ * Key: "<bookId>|<voice>|<passage>.<n>" (see `clipKeyOf` in ../passages.ts). The passage part
+ * covers everything that decides how the clip sounds, so editing a sentence or
+ * fixing a pronunciation makes new clips for just the passages it changes, and
+ * removing a book removes its audio.
+ *
+ * Before passages, clips were keyed by a hash of one sentence's text ("<bookId>|<voice>|<hash>",
+ * no dot). Nothing can find those any more; `forgetOldClips` clears them out.
  */
 let store: UseStore | null | undefined;
 let known: Set<string> | null = null;
@@ -50,34 +55,15 @@ export async function getTiming(key: string): Promise<ClipTiming | null> {
   }
 }
 
-export async function putTiming(key: string, timing: ClipTiming): Promise<void> {
-  const s = timingIdb();
-  if (!s) {
-    timingMemory.set(key, timing);
-    return;
-  }
-  try {
-    await set(key, timing, s);
-  } catch {
-    timingMemory.set(key, timing);
-  }
+/** Full key of a clip: `clip` is what `clipKeyOf` in ../passages.ts gives. */
+export function clipKey(bookId: string, voice: string, clip: string): string {
+  return `${bookId}|${voice}|${clip}`;
 }
 
-/** 53-bit hash of a string (two FNV-1a passes), good enough to key sentences. */
-export function textHash(s: string): string {
-  let h1 = 0x811c9dc5;
-  let h2 = 0x01000193 ^ s.length;
-  for (let i = 0; i < s.length; i++) {
-    const c = s.charCodeAt(i);
-    h1 = Math.imul(h1 ^ c, 16777619);
-    h2 = Math.imul(h2 ^ c, 2246822519);
-  }
-  return (h1 >>> 0).toString(36) + (h2 >>> 0).toString(36) + s.length.toString(36);
-}
-
-export function clipKey(bookId: string, voice: string, text: string): string {
-  return `${bookId}|${voice}|${textHash(text)}`;
-}
+/** Is this clip stored? Only certain once `knownClips()` has resolved (see `clipsListed`). */
+export const isStored = (key: string): boolean => known?.has(key) ?? false;
+/** True once the list of stored clips has been read. */
+export const clipsListed = (): boolean => known !== null;
 
 export function knownClips(): Promise<Set<string>> {
   if (known) return Promise.resolve(known);
@@ -103,17 +89,26 @@ export async function getClip(key: string): Promise<Blob | undefined> {
   }
 }
 
-export async function putClip(key: string, blob: Blob): Promise<void> {
-  (await knownClips()).add(key);
-  const s = idb();
-  if (!s) {
-    memory.set(key, blob);
-    return;
+/** Store a passage's clips. They can be read at once (from memory until they're written, or for good if that fails). */
+export async function putClips(clips: ReadonlyArray<{ key: string; blob: Blob; timing: ClipTiming }>): Promise<void> {
+  for (const c of clips) {
+    memory.set(c.key, c.blob);
+    timingMemory.set(c.key, c.timing);
+    known?.add(c.key);
   }
+  const s = idb();
+  const t = timingIdb();
+  if (!s || !t) return;
   try {
-    await set(key, blob, s);
+    // Timings first: a stored clip always has them.
+    await setMany(clips.map((c) => [c.key, c.timing]), t);
+    await setMany(clips.map((c) => [c.key, c.blob]), s);
   } catch {
-    memory.set(key, blob);
+    return; // storage is full or blocked: they stay in memory for this visit
+  }
+  for (const c of clips) {
+    if (memory.get(c.key) === c.blob) memory.delete(c.key);
+    if (timingMemory.get(c.key) === c.timing) timingMemory.delete(c.key);
   }
 }
 
@@ -128,17 +123,37 @@ export async function deleteClip(key: string): Promise<void> {
   if (t) await del(key, t).catch(() => {});
 }
 
-export async function deleteBookClips(bookId: string): Promise<void> {
+async function deleteClips(doomed: string[]): Promise<void> {
+  if (!doomed.length) return;
   const k = await knownClips();
-  const prefix = `${bookId}|`;
-  const doomed = [...k].filter((x) => x.startsWith(prefix));
-  doomed.forEach((x) => {
+  for (const x of doomed) {
     k.delete(x);
     memory.delete(x);
     timingMemory.delete(x);
-  });
+  }
   const s = idb();
-  if (s && doomed.length) await delMany(doomed, s).catch(() => Promise.all(doomed.map((x) => del(x, s).catch(() => {}))));
+  if (s) await delMany(doomed, s).catch(() => Promise.all(doomed.map((x) => del(x, s).catch(() => {}))));
   const t = timingIdb();
-  if (t && doomed.length) await delMany(doomed, t).catch(() => {});
+  if (t) await delMany(doomed, t).catch(() => {});
+}
+
+export async function deleteBookClips(bookId: string): Promise<void> {
+  const prefix = `${bookId}|`;
+  await deleteClips([...(await knownClips())].filter((x) => x.startsWith(prefix)));
+}
+
+/** Remove a book's audio from before passages (any voice): nothing can play it any more. Returns how many sentences that was. */
+export async function forgetOldClips(bookId: string): Promise<number> {
+  const prefix = `${bookId}|`;
+  const old = [...(await knownClips())].filter((x) => x.startsWith(prefix) && !/\.\d+$/.test(x));
+  await deleteClips(old);
+  return old.length;
+}
+
+/** Remove a voice's clips of a book that aren't in its current plan (the text or a pronunciation changed since). */
+export async function keepOnly(bookId: string, voice: string, wanted: ReadonlySet<string>): Promise<number> {
+  const prefix = clipKey(bookId, voice, "");
+  const stale = [...(await knownClips())].filter((x) => x.startsWith(prefix) && !wanted.has(x));
+  await deleteClips(stale);
+  return stale.length;
 }

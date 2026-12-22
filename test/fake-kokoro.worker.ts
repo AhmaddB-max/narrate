@@ -2,23 +2,27 @@
 /**
  * FAKE_KOKORO_SHIM: test-only stand-in for lib/tts/kokoro/kokoro.worker.ts.
  *
- * Speaks the same protocol as the real worker but, instead of running the
- * voice model, returns a real MP3 (same encoder settings: mono, 24 kHz,
- * 64 kbps) of a tone whose length is proportional to the sentence. Delays,
- * failures and hangs are controlled from the page through a BroadcastChannel,
- * so the e2e script can simulate a slow or stuck voice.
+ * Speaks the same protocol as the real worker and runs the same code on what
+ * comes out of the model (lib/tts/kokoro/speak-passage.ts: cutting a passage
+ * into sentences, falling back to single sentences, MP3). Only the model is
+ * fake: it returns a tone for every sound, silence for spaces and punctuation,
+ * and how many frames each token lasted, like the timestamped Kokoro does.
+ * Delays, failures and hangs are controlled from the page through a
+ * BroadcastChannel, so the e2e script can simulate a slow, stuck or odd voice.
  *
  * Only the `build:pwa-fake` build uses it (see vite.config.mts); the
  * production build is checked to contain no trace of it.
  */
-import { Mp3Encoder } from "@breezystack/lamejs";
+import type { Passage } from "@/lib/tts/passages";
+import { encodeClip } from "@/lib/tts/kokoro/encode-clip";
+import { speakPassage, type RunModel } from "@/lib/tts/kokoro/speak-passage";
 
 interface FakeConfig {
   /** Time to "load the model". */
   initMs: number;
-  /** Time to "generate" each sentence. */
+  /** Time to "generate" each passage. */
   synthMs: number;
-  /** Seconds of audio per character of text. */
+  /** Pace: seconds of audio per character, roughly (0.03 = two frames per sound). */
   secsPerChar: number;
   /** Swallow every synth request from now on (a hung worker; only a restart helps). */
   hang: boolean;
@@ -26,9 +30,11 @@ interface FakeConfig {
   pause: boolean;
   /** Fail model loading. */
   failInit: boolean;
+  /** What the model says about durations: right, none at all (the older model), or ones that don't fit. */
+  durations: "ok" | "none" | "wrong";
 }
 
-let config: FakeConfig = { initMs: 300, synthMs: 120, secsPerChar: 0.03, hang: false, pause: false, failInit: false };
+let config: FakeConfig = { initMs: 300, synthMs: 120, secsPerChar: 0.03, hang: false, pause: false, failInit: false, durations: "ok" };
 let gotConfig = false;
 const channel = new BroadcastChannel("narrate-fake-kokoro");
 channel.onmessage = (e: MessageEvent) => {
@@ -44,6 +50,7 @@ const post = (msg: unknown, transfer: Transferable[] = []) => (self as unknown a
 const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms));
 let ready: Promise<void> | null = null;
 let synthCount = 0;
+let passes = 0;
 
 async function init(device: string) {
   for (let i = 0; i < 20 && !gotConfig; i++) await sleep(20);
@@ -55,62 +62,27 @@ async function init(device: string) {
   post({ type: "ready", device, dtype: "fake" });
 }
 
-function hash(s: string) {
-  let h = 0;
-  for (let i = 0; i < s.length; i++) h = (h * 31 + s.charCodeAt(i)) | 0;
-  return Math.abs(h);
-}
+const RATE = 24000;
+const FRAME = 600;
+const BOUNDARY_FRAMES = 8;
 
-function tone(text: string): { mp3: Uint8Array; duration: number } {
-  const rate = 24000;
-  const duration = Math.max(0.4, text.length * config.secsPerChar);
-  const n = Math.round(duration * rate);
-  const freq = 180 + (hash(text) % 12) * 25;
-  const pcm = new Int16Array(n);
-  const fade = Math.round(rate * 0.02);
-  for (let i = 0; i < n; i++) {
-    const env = Math.min(1, i / fade, (n - i) / fade);
-    pcm[i] = Math.round(Math.sin((2 * Math.PI * freq * i) / rate) * 6000 * env);
-  }
-  const enc = new Mp3Encoder(1, rate, 64);
-  const parts: Uint8Array[] = [];
-  for (let i = 0; i < n; i += 9216) {
-    const out = enc.encodeBuffer(pcm.subarray(i, i + 9216));
-    if (out.length) parts.push(new Uint8Array(out));
-  }
-  const end = enc.flush();
-  if (end.length) parts.push(new Uint8Array(end));
-  const mp3 = new Uint8Array(parts.reduce((a, p) => a + p.length, 0));
-  let off = 0;
-  for (const p of parts) {
-    mp3.set(p, off);
-    off += p.length;
-  }
-  return { mp3, duration };
-}
-
-/**
- * Kokoro-style durations for the fake clip, like the timestamped model gives:
- * one token per letter (a placeholder phoneme), a space token between words,
- * punctuation tokens, BOS/EOS; frames spread over the tone's length. Lets the
- * e2e test exercise the real word-timing path.
- */
-function fakeTiming(text: string, duration: number) {
-  const ids: number[] = [0];
-  for (const ch of text) {
-    if (/\s/.test(ch)) ids.push(16);
-    else if (/[,.;:!?]/.test(ch)) ids.push(3);
-    else ids.push(43 + (ch.toLowerCase().charCodeAt(0) % 26));
-  }
-  ids.push(0);
-  const frames = Math.max(ids.length, Math.round(duration * 40));
-  const dur = ids.map(() => Math.floor(frames / ids.length));
-  const samples = Math.round(duration * 24000);
-  return { v: 1, sr: 24000, parts: [{ at: 1105, spf: samples / dur.reduce((a, b) => a + b, 0), ids, dur }] };
-}
+const fakeModel: RunModel = async (ids) => {
+  passes++;
+  const scale = config.secsPerChar / 0.03;
+  const frames = ids.map((id) => (id === 0 ? BOUNDARY_FRAMES : Math.max(1, Math.round((id === 16 ? 1 : id <= 15 ? 8 : 2) * scale))));
+  const samples = new Float32Array(frames.reduce((a, b) => a + b, 0) * FRAME);
+  const freq = 180 + (ids.reduce((h, id) => (h * 31 + id) % 9973, 7) % 12) * 25;
+  let at = 0;
+  frames.forEach((n, k) => {
+    const len = n * FRAME;
+    if (ids[k] > 16) for (let i = at; i < at + len; i++) samples[i] = Math.sin((2 * Math.PI * freq * i) / RATE) * 0.18;
+    at += len;
+  });
+  return { samples, sampleRate: RATE, durations: config.durations === "none" ? null : config.durations === "wrong" ? frames.slice(1) : frames };
+};
 
 self.onmessage = async (e: MessageEvent) => {
-  const msg = e.data as { type: "init"; device: string } | { type: "synth"; id: number; text: string; voice: string };
+  const msg = e.data as { type: "init"; device: string } | { type: "synth"; id: number; passage: Passage; voice: string };
   if (msg.type === "init") {
     ready ??= init(msg.device).catch((err: unknown) => {
       ready = null;
@@ -121,15 +93,22 @@ self.onmessage = async (e: MessageEvent) => {
   if (msg.type === "synth") {
     if (ready) await ready;
     while (config.pause) await sleep(50);
+    const { passage, voice } = msg;
+    const about = { id: msg.id, key: passage.key, voice, starter: Boolean(passage.starter), sentences: passage.sentences.map((s) => s.index) };
     if (config.hang) {
-      channel.postMessage({ type: "hung", id: msg.id, text: msg.text.slice(0, 40) });
+      channel.postMessage({ type: "hung", ...about });
       return; // never answer: a stuck worker
     }
     const started = performance.now();
     await sleep(config.synthMs);
-    const { mp3, duration } = tone(msg.text);
+    const before = passes;
+    const spoken = await speakPassage(passage, fakeModel, { canSplit: config.durations !== "none", onStep: () => post({ type: "alive" }) });
+    const clips = spoken.clips.map(encodeClip);
     synthCount++;
-    channel.postMessage({ type: "synth", n: synthCount, chars: msg.text.length });
-    post({ type: "audio", id: msg.id, mp3: mp3.buffer, duration, ms: performance.now() - started, timing: fakeTiming(msg.text, duration) }, [mp3.buffer]);
+    channel.postMessage({ type: "synth", n: synthCount, ...about, passes: passes - before, apart: spoken.apart ?? null, clips: clips.length });
+    post(
+      { type: "audio", id: msg.id, clips, ms: performance.now() - started, apart: spoken.apart },
+      clips.map((c) => c.mp3.buffer as ArrayBuffer),
+    );
   }
 };

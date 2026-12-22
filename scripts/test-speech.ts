@@ -1,23 +1,27 @@
 /**
- * Pronunciation and word-timing checks. Run: npm run test:speech
+ * Speech checks. Run: npm run test:speech
  *
- * 1. Tricky everyday words: what each voice is sent (lib/text/pronounce), and
- *    for the browser voice what espeak-ng (the phonemizer kokoro-js uses) then
- *    makes of it. The iPhone voice (FluidAudio) can't run here: for it, the
- *    exact phonemes it gets from Narrate's custom dictionary are checked, and
- *    with MISAKI_DATA=<misaki/data dir> set, the rest are looked up the way
- *    FluidAudio does (custom dictionary → Misaki dictionary → "guessed").
- * 2. Word timings: sentences are phonemized with espeak-ng, given random but
- *    plausible Kokoro durations, and the alignment must find every word.
- * 3. PDF line joining ("coun-" + "try").
+ * 1. Device and cloud voices: the text they are given, with the words they
+ *    misread respelled (lib/text/pronounce). The natural narrator doesn't use
+ *    this any more; its sounds are checked by test:g2p, passages by
+ *    test:passages and the book plan by test:plan.
+ * 2. The voice worker's core (lib/tts/kokoro/speak-passage.ts) with a stand-in
+ *    model: a passage becomes one clip per sentence, and is spoken sentence by
+ *    sentence when it can't be cut. Nothing is skipped.
+ * 3. Word timings: exact ones from the narrator's own phonemes, and the two
+ *    fallbacks (lined up by likeness, estimated).
+ * 4. Voice blends, credits, and PDF line joining ("coun-" + "try").
  */
 import { readFileSync } from "node:fs";
 import path from "node:path";
-import { phonemize } from "phonemizer";
+import { CREDITS, DICTIONARY_NOTICE } from "../lib/credits";
 import { joinAcrossLine } from "../lib/pdf/clean";
-import { HETERONYMS } from "../lib/text/pronounce/heteronyms";
-import { nativeLexicon, speakable, type SpeechEngine } from "../lib/text/pronounce";
-import { alignWords, encodePhonemes, estimateWords, phonemeWords, wordAt, type ClipTiming } from "../lib/tts/timing";
+import { speakable } from "../lib/text/pronounce";
+import { alone, speakPassage, type RunModel } from "../lib/tts/kokoro/speak-passage";
+import { blendMelody, KOKORO_VOICES, STYLE_SIZE, voiceMix } from "../lib/tts/kokoro/voices";
+import { gapMs, joinParts, speedFor, type Passage } from "../lib/tts/passages";
+import { BookSpeech, tokenTimes, type PlanSegment } from "../lib/tts/speech-plan";
+import { alignWords, encodePhonemes, estimateWords, phonemeWords, wordAt, type ClipTiming, type SpeechWord } from "../lib/tts/timing";
 
 let failed = 0;
 function check(name: string, ok: boolean, detail?: unknown) {
@@ -25,182 +29,182 @@ function check(name: string, ok: boolean, detail?: unknown) {
   console.log(`${ok ? "✓" : "✗"} ${name}${detail !== undefined ? `  — ${typeof detail === "string" ? detail : JSON.stringify(detail)}` : ""}`);
 }
 
-async function espeak(text: string): Promise<string> {
-  return (await phonemize(text, "en-us")).join(" ");
-}
-
-async function main() {
-// ── 1. Pronunciation ───────────────────────────────────────────────────────
-
-const lexicon = await nativeLexicon();
-const misakiDir = process.env.MISAKI_DATA;
-const gold: Record<string, unknown> = misakiDir ? JSON.parse(readFileSync(path.join(misakiDir, "us_gold.json"), "utf8")) : {};
-const silver: Record<string, unknown> = misakiDir ? JSON.parse(readFileSync(path.join(misakiDir, "us_silver.json"), "utf8")) : {};
-const dictionary = (w: string) => {
-  const v = gold[w] ?? silver[w] ?? gold[w.toLowerCase()] ?? silver[w.toLowerCase()];
-  return v == null ? null : typeof v === "string" ? v : ((v as Record<string, string>).DEFAULT ?? null);
-};
-/** Roughly what FluidAudio 0.18.5 resolves each word of the spoken text to. */
-function nativeSays(spoken: string): string {
-  return spoken
-    .replace(/[’‘]/g, "'")
-    .split(/\s+/)
-    .map((raw) => raw.replace(/^[^\p{L}\p{N}']+|[^\p{L}\p{N}]+$/gu, ""))
-    .filter(Boolean)
-    .map((w) => lexicon[w] ?? lexicon[w.toLowerCase()] ?? (misakiDir ? (dictionary(w) ?? `?${w}`) : w))
-    .join(" ");
-}
-
-interface Case {
-  text: string;
-  /** Substrings expected in what each voice is sent. */
-  native?: string[];
-  web?: string[];
-  /** Substrings expected in espeak-ng's phonemes for the web text. */
-  webPhonemes?: string[];
-  /** Substrings expected in the iPhone voice's phonemes (custom dictionary / Misaki). */
-  nativePhonemes?: string[];
-  /** The text must reach the voice unchanged. */
-  same?: boolean;
-}
-
-const CASES: Case[] = [
-  { text: "The country was quiet.", same: true, webPhonemes: ["kˈʌntɹi"], nativePhonemes: misakiDir ? ["kˈʌntɹi"] : [] },
-  { text: "Both countries signed it.", nativePhonemes: ["kˈʌntɹiz"], webPhonemes: ["kˈʌntɹiz"] },
-  { text: "Their cities grew for minutes.", nativePhonemes: ["sˈɪTiz", "mˈɪnəts"] },
-  { text: "We live here now.", nativePhonemes: ["lˈɪv"], webPhonemes: ["lˈɪv"] },
-  { text: "They watched a live concert.", same: true, webPhonemes: ["lˈaɪv"] },
-  { text: "He read the letter twice.", web: ["He red the"], webPhonemes: ["ɹˈɛd"], nativePhonemes: ["ɹˈɛd"] },
-  { text: "Please read it aloud.", same: true, webPhonemes: ["ɹˈiːd"] },
-  { text: "She had read every page.", web: ["had red"], nativePhonemes: ["ɹˈɛd"] },
-  { text: "Please close the door.", web: ["cloze the"], webPhonemes: ["klˈoʊz"], nativePhonemes: ["klˈOz"] },
-  { text: "The house was close to the sea.", same: true, webPhonemes: ["klˈoʊs"] },
-  { text: "The lead pipe was heavy.", web: ["led pipe"], webPhonemes: ["lˈɛd"], nativePhonemes: ["lˈɛd"] },
-  { text: "She will lead the team.", same: true, webPhonemes: ["lˈiːd"] },
-  { text: "I used to swim every day.", web: ["yoost to"], webPhonemes: ["jˈuːst"], nativePhonemes: ["jˈust"] },
-  { text: "It was used to make bread.", same: true },
-  { text: "The use of force was rare.", nativePhonemes: ["jˈus"], webPhonemes: ["jˈuːs"] },
-  { text: "We use it daily.", same: true },
-  { text: "The road wound through the hills.", web: ["wownd through"], webPhonemes: ["wˈaʊnd"], nativePhonemes: ["wˈWnd"] },
-  { text: "A minute detail caught her eye.", web: ["my-noot detail"], nativePhonemes: ["mInˈut"] },
-  { text: "They plan to record the album.", nativePhonemes: ["ɹəkˈɔɹd"], webPhonemes: ["ɹᵻkˈoːɹd"] },
-  { text: "From past to present.", same: true },
-  { text: "The content of the book.", nativePhonemes: ["kˈɑntɛnt"] },
-  { text: "She was content with that.", same: true },
-  { text: "Chapter IV", native: ["Chapter four"], web: ["Chapter four"], webPhonemes: ["fˈoːɹ"] },
-  { text: "Henry VIII had six wives.", native: ["Henry the eighth"], webPhonemes: ["ˈeɪtθ"] },
-  { text: "I think, therefore I am.", same: true },
-  { text: "Some fruits, e.g. apples, keep well.", native: ["for example apples"], web: ["for example apples"] },
-  { text: "Bring tools, i.e., hammers.", native: ["that is, hammers"] },
-  { text: "Pens, paper, etc.", native: ["et cetera."] },
-  { text: "See Fig. 3 and pp. 12–14.", native: ["Figure 3", "pages 12–14"] },
-  { text: "Dr. Smith arrived.", same: true },
-  { text: "Grant, P. (2004).", same: true },
-  { text: "It cost $5.50 in 1990.", same: true },
-  { text: "On 3 March 2021 at 10:30 we left.", same: true },
-  { text: "It’s the country’s best.", same: true, webPhonemes: ["kˈʌntɹiz"] },
-  { text: "The ﬁrst oﬃce was coun­try-wide.", native: ["first office was country-wide"] },
-  { text: "ᴛʜᴇ ᴄᴏᴜɴᴛʀʏ", native: ["the country"] },
-  { text: "Rock & roll.", native: ["Rock and roll."] },
-];
-
-console.log("Pronunciation");
-for (const c of CASES) {
-  const n = speakable(c.text, "native");
-  const w = speakable(c.text, "web");
-  const webPh = await espeak(w.spoken);
-  const natPh = nativeSays(n.spoken);
-  const problems: string[] = [];
-  const has = (hay: string, needles: string[] | undefined, label: string) => {
-    for (const x of needles ?? []) if (!hay.includes(x)) problems.push(`${label} lacks "${x}"`);
-  };
-  if (c.same) {
-    if (w.spoken !== c.text.replace(/­/g, "")) problems.push(`web text changed: ${w.spoken}`);
-    if (n.spoken !== c.text && !/zqx/.test(n.spoken) && !c.nativePhonemes?.length) problems.push(`native text changed: ${n.spoken}`);
-  }
-  has(n.spoken, c.native, "native text");
-  has(w.spoken, c.web, "web text");
-  has(webPh, c.webPhonemes, "espeak");
-  has(natPh, c.nativePhonemes, "iPhone phonemes");
-  check(c.text, problems.length === 0, problems.length ? problems.join("; ") : `web "${w.spoken}" → ${webPh}  |  iPhone "${n.spoken}"`);
-}
-
-// Every heteronym token the iPhone voice can be sent is defined in its dictionary.
-const tokens = new Set<string>();
-for (const c of CASES) for (const m of speakable(c.text, "native").spoken.matchAll(/zqx[a-z]+/g)) tokens.add(m[0]);
-check("every reading token is in the iPhone dictionary", [...tokens].every((t) => t in lexicon), [...tokens]);
-const vocab = new Set("AIOWYbdfhijklmnpstuvwzæðŋɑɔəɛɜɡɪɹɾʃʊʌʒʤʧˈˌθᵊᵻʔT");
-check(
-  "the iPhone dictionary only uses phonemes Kokoro knows",
-  Object.values(lexicon).every((ipa) => [...ipa].every((ch) => vocab.has(ch))),
-  `${Object.keys(lexicon).length} entries, ${Object.keys(HETERONYMS).length} heteronyms`,
-);
-check("the user's own pronunciation wins", speakable("The country was quiet.", "native", [{ word: "country", say: "kun-tree" }]).spoken === "The kun-tree was quiet.");
-check("…and follows the possessive", speakable("The Country’s flag.", "web", [{ word: "country", say: "kun-tree" }]).spoken === "The kun-tree's flag.");
-
-// ── 2. Word timings ────────────────────────────────────────────────────────
-
-console.log("\nWord timings");
 let seed = 7;
 const rand = () => ((seed = (seed * 1103515245 + 12345) % 2147483648) / 2147483648);
 
-/** Build Kokoro-like timing for `phonemes` (BOS, tokens, EOS) and remember each spoken word's true span. */
-function fakeTiming(phonemes: string, trimSamples: number): { timing: ClipTiming; truth: Array<[number, number]> } {
-  const ids = [0, ...encodePhonemes(phonemes), 0];
-  const dur = ids.map((id, i) => (i === 0 ? 8 : id === 0 ? 6 : id === 16 ? 1 + Math.round(rand()) : id <= 15 ? 6 + Math.round(rand() * 6) : 2 + Math.round(rand() * 4)));
-  const timing: ClipTiming = { v: 1, sr: 24000, parts: [{ at: -trimSamples, spf: 600, ids, dur }] };
-  const truth = phonemeWords(timing).map((w) => [w.start, w.end] as [number, number]);
-  return { timing, truth };
+async function main() {
+// ── 1. Text for device and cloud voices ────────────────────────────────────
+
+console.log("Text for device and cloud voices");
+const CASES: Array<[text: string, spoken: string | null]> = [
+  ["The country was quiet.", null],
+  ["They watched a live concert.", null],
+  ["He read the letter twice.", "He red the letter twice."],
+  ["Please read it aloud.", null],
+  ["Please close the door.", "Please cloze the door."],
+  ["The house was close to the sea.", null],
+  ["The lead pipe was heavy.", "The led pipe was heavy."],
+  ["I used to swim every day.", "I yoost to swim every day."],
+  ["A minute detail caught her eye.", "A my-noot detail caught her eye."],
+  ["Chapter IV", "Chapter four"],
+  ["Henry VIII had six wives.", "Henry the eighth had six wives."],
+  ["I think, therefore I am.", null],
+  ["Some fruits, e.g. apples, keep well.", "Some fruits, for example apples, keep well."],
+  ["See Fig. 3 and pp. 12–14.", "See Figure 3 and pages 12–14."],
+  ["Dr. Smith arrived.", null],
+  ["It cost $5.50 in 1990.", null],
+  ["The ﬁrst oﬃce was coun­try-wide.", "The first office was country-wide."],
+  ["ᴛʜᴇ ᴄᴏᴜɴᴛʀʏ", "the country"],
+  ["Rock & roll.", "Rock and roll."],
+];
+for (const [text, want] of CASES) {
+  const got = speakable(text, "web").spoken;
+  check(text, got === (want ?? text), got === (want ?? text) ? (want ? got : "unchanged") : `got “${got}”`);
+}
+check("your own pronunciation wins, also in the possessive", speakable("The Country’s flag.", "web", [{ word: "country", say: "kun-tree" }]).spoken === "The kun-tree's flag.");
+
+// ── 2. Passage → clips ─────────────────────────────────────────────────────
+
+console.log("\nThe voice worker's core, with a stand-in model");
+const PARAGRAPHS = [
+  ["Chapter Two"],
+  ["He read the letter where they live.", "It cost $3.50, and the well-known doctor paid.", "“Really?” she asked.", "In 1994, King Charles I was only a memory."],
+  ["The wind had wound itself round the house, and the old men said nothing at all about it.", "Nobody spoke.", "The country was quiet."],
+];
+const segments: PlanSegment[] = PARAGRAPHS.flatMap((p, b) => p.map((text, k) => ({ text, blockId: `b${b}`, isHeading: b === 0, endsBlock: k === p.length - 1 })));
+
+const FRAME = 600;
+type Pass = { ids: number[]; row: number; speed: number; frames: number[] };
+/** Tones for sounds, silence for the rest, a random but plausible length for each token. */
+function model(durations: "ok" | "none" | "wrong" | "throws" | "nonsense"): { run: RunModel; passes: Pass[] } {
+  const passes: Pass[] = [];
+  const run: RunModel = async (ids, row, speed) => {
+    const frames = ids.map((id) => (id === 0 ? 10 : id === 16 ? 1 : id <= 15 ? 8 + Math.floor(rand() * 10) : 2 + Math.floor(rand() * 4)));
+    const several = ids.length > 80;
+    passes.push({ ids, row, speed, frames });
+    if (durations === "throws" && several) throw new Error("out of memory");
+    const samples = new Float32Array(frames.reduce((a, b) => a + b, 0) * FRAME);
+    let at = 0;
+    frames.forEach((n, k) => {
+      if (ids[k] > 16) for (let i = at; i < at + n * FRAME; i++) samples[i] = Math.sin(i / 7) * 0.2;
+      at += n * FRAME;
+    });
+    if (durations === "nonsense" && several) samples.fill(NaN);
+    return { samples, sampleRate: 24000, durations: durations === "none" ? null : durations === "wrong" ? frames.slice(1) : frames };
+  };
+  return { run, passes };
 }
 
-const SENTENCES = [
-  "The lighthouse keeper watched over a quiet harbor where boats returned each evening.",
-  "In 1990, the country of the north spent $5.50 on each of the 12 lamps, e.g. the brass ones.",
-  "“Stop!” she said — and then, after a long pause, she laughed at the whole idea.",
-  "Chapter IV: Henry VIII and the FBI met at 10:30 to discuss it.",
-  "He read the letter, closed the door, and walked out into the cold night air.",
-];
+const book = new BookSpeech(segments, { voice: "af_heart" });
+await book.ensureAll();
+const plan = book.passages(0)!;
+const passage = plan.reduce((a, b) => (b.sentences.length > a.sentences.length ? b : a));
+check("the test passage has several sentences", passage.sentences.length >= 3 && passage.tokens > 78, `${passage.sentences.length} sentences, ${passage.tokens} tokens`);
+
+const covers = (p: Passage, clips: Array<{ index: number }>) => JSON.stringify(clips.map((c) => c.index)) === JSON.stringify(p.sentences.map((s) => s.index));
+{
+  const m = model("ok");
+  const r = await speakPassage(passage, m.run);
+  check("one pass, one clip per sentence", m.passes.length === 1 && !r.apart && covers(passage, r.clips), `${m.passes.length} pass, ${r.clips.length} clips`);
+  check("the pass uses the passage's style row and speed", m.passes[0].row === passage.styleRow && m.passes[0].speed === speedFor("af_heart"), { row: m.passes[0].row, speed: m.passes[0].speed });
+  // Every tone sample of the pass is in some clip: nothing audible was cut off.
+  const tones = m.passes[0].ids.reduce((n, id, k) => n + (id > 16 ? m.passes[0].frames[k] * FRAME : 0), 0);
+  const kept = r.clips.reduce((n, c) => n + c.samples.reduce((k, x) => k + (x !== 0 ? 1 : 0), 0), 0);
+  check("no sound is lost at the cuts", kept / tones > 0.99, `${((kept / tones) * 100).toFixed(2)} % of the sound kept`);
+
+  const gap = gapMs(470, r.clips[0], r.clips[1], 60);
+  check("the gap makes up the pause that isn't there yet", Math.abs(gap + 60 + ((r.clips[0].tail + r.clips[1].lead) / 24000) * 1000 - 470) <= 1 || gap === 0, { gap });
+}
+{
+  // Exact word times: the middle of each word, as the model timed it, lights that word.
+  let words = 0;
+  let wrong = 0;
+  for (const p of plan) {
+    const m = model("ok");
+    const r = await speakPassage(p, m.run);
+    const startOf = [0];
+    m.passes[0].frames.forEach((f, k) => startOf.push(startOf[k] + f * FRAME));
+    r.clips.forEach((c, n) => {
+      const s = p.sentences[n];
+      const u = book.unit(s.index)!;
+      const times = tokenTimes(u.tokens, u.phonemes, c.timing)?.map((w) => ({ start: w.start, end: w.end, t0: w.from, t1: w.to }));
+      const clipStart = startOf[1 + s.tokenStart] - c.timing.parts[0].at; // where the clip begins in the pass
+      for (const t of u.tokens) {
+        if (!t.isWord || !t.phonemes) continue;
+        words++;
+        const a = s.tokenStart + encodePhonemes(u.phonemes.slice(0, t.phonemeStart)).length;
+        const b = s.tokenStart + encodePhonemes(u.phonemes.slice(0, t.phonemeEnd)).length;
+        const middle = (startOf[1 + a] + startOf[1 + b]) / 2 - clipStart;
+        if (!times || times[wordAt(times, middle / 24000, 0)]?.start !== t.start) wrong++;
+      }
+    });
+  }
+  check("each word is lit while it's said", words > 50 && wrong <= 1, `${words - wrong} of ${words} words`); // "well-known" shares one run of sound
+}
+for (const [kind, extra] of [["none", 1], ["wrong", 1], ["throws", 1], ["nonsense", 1]] as const) {
+  const m = model(kind);
+  let steps = 0;
+  const r = await speakPassage(passage, m.run, { onStep: () => steps++ });
+  const wanted = passage.sentences.map((_, n) => JSON.stringify(encodePhonemes(alone(passage, n).phonemes)));
+  const said = m.passes.slice(extra).map((p) => JSON.stringify(p.ids.slice(1, -1)));
+  check(
+    `durations “${kind}”: sentence by sentence, all of it`,
+    Boolean(r.apart) && covers(passage, r.clips) && steps === passage.sentences.length && JSON.stringify(said) === JSON.stringify(wanted) && r.clips.every((c) => c.samples.length > 2000),
+    `${m.passes.length} passes: ${r.apart}`,
+  );
+}
+{
+  const m = model("none");
+  const r = await speakPassage(passage, m.run, { canSplit: false });
+  check("a model known to give no durations isn't asked for the whole passage first", m.passes.length === passage.sentences.length && covers(passage, r.clips) && r.clips.every((c) => c.timing.parts.length === 0));
+  const silent: RunModel = async (ids) => ({ samples: new Float32Array(ids.length * FRAME), sampleRate: 24000, durations: ids.map(() => 1) });
+  const err = await speakPassage(passage, silent).then(() => null, (e: Error) => e.message);
+  check("silence is reported, not played", err !== null, String(err));
+}
+{
+  // A sentence too long for one pass: its parts join into one clip with word times all the way.
+  const long = Array.from({ length: 14 }, (_, i) => `the old men of the village, who had seen ${i + 2} winters, said nothing at all`).join(", and ");
+  const b = new BookSpeech([{ text: `${long}.`, blockId: "x", isHeading: false, endsBlock: true }], { voice: "af_heart" });
+  await b.ensureAll();
+  const refs = b.clips(0)!;
+  const clips = [];
+  for (const r of refs) clips.push((await speakPassage(r.passage, model("ok").run)).clips[r.n]);
+  const u = b.unit(0)!;
+  const times = tokenTimes(u.tokens, u.phonemes, joinParts(clips).timing);
+  check("a very long sentence: parts joined, a time for every word", refs.length > 1 && times?.length === u.tokens.filter((t) => t.isWord && t.phonemes).length, `${refs.length} parts, ${times?.length} words`);
+}
+
+// ── 3. Word timings: the fallbacks ─────────────────────────────────────────
+
+console.log("\nWord timings without a match");
 let totalWords = 0;
 let wrong = 0;
-for (const sentence of SENTENCES) {
-  const s = speakable(sentence, "web");
-  // Phonemize word by word so the true owner of every spoken word is known, then merge a few
-  // short function words the way espeak does in running text ("ʌvðə").
-  const perWord = await Promise.all(s.words.map((w) => (w.spoken ? espeak(w.spoken) : Promise.resolve(""))));
+for (let k = 0; k < segments.length * 3; k++) {
+  const u = book.unit(k % segments.length)!;
+  // Phonemes that no longer add up with the page's words: some short words merged ("of the" → "ʌvðə").
   const groups: Array<{ ph: string; owner: number }> = [];
-  perWord.forEach((ph, k) => {
-    for (const part of ph.split(/\s+/).filter(Boolean)) groups.push({ ph: part, owner: k });
-  });
-  for (let g = 0; g < groups.length - 1; g++) {
-    if (groups[g].ph.length <= 3 && groups[g + 1].owner !== groups[g].owner && rand() < 0.5) {
-      groups[g + 1] = { ph: groups[g].ph + groups[g + 1].ph, owner: -1 }; // merged: either owner is fine
-      groups.splice(g, 1);
-    }
+  const words: SpeechWord[] = [];
+  for (const t of u.tokens) {
+    if (!t.isWord || !t.phonemes) continue;
+    for (const ph of t.phonemes.split(" ")) groups.push({ ph, owner: words.length });
+    words.push({ start: t.start, end: t.end, spoken: t.spoken });
   }
-  const phonemes = groups.map((g) => g.ph).join(" ");
-  const { timing, truth } = fakeTiming(phonemes, 3000);
-  const spoken = phonemeWords(timing);
-  const aligned = alignWords(s.words, spoken);
-  if (!aligned) {
-    check(`alignment: ${sentence.slice(0, 40)}…`, false, "no alignment");
-    continue;
-  }
-  // A page word is right if the word lit at its middle is that word (or a merged neighbour).
+  for (let g = 0; g < groups.length - 1; g++)
+    if (groups[g].ph.length <= 3 && groups[g + 1].owner !== groups[g].owner && rand() < 0.5) groups.splice(g, 2, { ph: groups[g].ph + groups[g + 1].ph, owner: -1 });
+  const ids = [0, ...encodePhonemes(groups.map((g) => g.ph).join(" ")), 0];
+  const timing: ClipTiming = { v: 1, sr: 24000, parts: [{ at: 0, spf: FRAME, ids, dur: ids.map((id) => (id === 16 ? 1 : 2 + Math.round(rand() * 4))) }] };
+  const truth = phonemeWords(timing);
+  const aligned = alignWords(words, truth);
   let bad = 0;
-  s.words.forEach((w, k) => {
-    if (!w.spoken) return;
-    totalWords++;
+  words.forEach((_, k) => {
     const mine = groups.map((g, gi) => (g.owner === k ? gi : -1)).filter((gi) => gi >= 0);
-    const span = mine.length ? [truth[mine[0]][0], truth[mine[mine.length - 1]][1]] : null;
-    if (!span) return; // merged into a neighbour: no ground truth
-    const lit = wordAt(aligned, (span[0] + span[1]) / 2, 0);
-    if (lit !== k) bad++;
+    if (!mine.length) return; // merged into a neighbour: no ground truth
+    totalWords++;
+    if (!aligned || wordAt(aligned, (truth[mine[0]].start + truth[mine[mine.length - 1]].end) / 2, 0) !== k) bad++;
   });
   wrong += bad;
-  check(`alignment: ${sentence.slice(0, 48)}…`, bad <= 1, `${s.words.length} words, ${spoken.length} spoken words, ${bad} wrong`);
 }
-check("overall word accuracy ≥ 95%", wrong / Math.max(1, totalWords) <= 0.05, `${totalWords - wrong}/${totalWords}`);
-
+check("lined up by likeness: ≥ 95 % of the words", totalWords > 40 && wrong / totalWords <= 0.05, `${totalWords - wrong}/${totalWords}`);
 {
   const s = speakable("A short sentence, with a pause.", "web");
   const est = estimateWords(s.display, s.words, 2.0);
@@ -209,7 +213,21 @@ check("overall word accuracy ≥ 95%", wrong / Math.max(1, totalWords) <= 0.05, 
   check("no word before the speech starts", wordAt(est, 0, 0) === -1 && wordAt(est, 0.1) === 0);
 }
 
-// ── 3. PDF line joining ────────────────────────────────────────────────────
+// ── 4. Voices, PDF line joining ────────────────────────────────────────────
+
+console.log("\nVoices");
+{
+  const lively = KOKORO_VOICES.find((v) => v.name === "Heart, livelier")!;
+  const mix = voiceMix(lively.id);
+  check("“Heart, livelier” is Heart with 35 % of Jessica's melody", mix.base === "af_heart" && mix.melody?.from === "af_jessica" && mix.melody.share === 0.35, mix);
+  const own = Float32Array.from({ length: STYLE_SIZE * 2 }, () => 1);
+  const out = blendMelody(own, own.map(() => 3), 0.35);
+  check("only the melody half of every row changes", out.every((x, i) => Math.abs(x - (i % 256 < 128 ? 1 : 1.7)) < 1e-6) && own.every((x) => x === 1));
+  check("it speaks at Heart's pace, in American English", speedFor(lively.id) === speedFor("af_heart") && new BookSpeech([], { voice: lively.id }).accent === "us");
+  check("every other voice is a plain Kokoro voice", KOKORO_VOICES.every((v) => v === lively || (voiceMix(v.id).base === v.id && !voiceMix(v.id).melody)));
+}
+
+check("Credits show the dictionaries' notices word for word, and Kokoro", DICTIONARY_NOTICE === readFileSync(path.join(__dirname, "../lib/text/speech/data/NOTICE.txt"), "utf8") && CREDITS.some((c) => /Kokoro-82M/.test(c.name) && /Apache/.test(c.licence)));
 
 console.log("\nPDF line joining");
 check('"coun-" + "try" joins', joinAcrossLine("the whole coun-", "try in") === "dehyphenate");

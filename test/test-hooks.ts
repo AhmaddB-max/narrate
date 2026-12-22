@@ -7,6 +7,7 @@
 import { diagnosticsReport } from "@/lib/diagnostics";
 import { usePowerStore } from "@/lib/platform/battery";
 import { usePlayerStore } from "@/lib/store/player-store";
+import { usePronunciationStore } from "@/lib/store/pronunciation-store";
 import { useSettingsStore } from "@/lib/store/settings-store";
 import { sharedAudio } from "@/lib/tts/audio-element";
 import { narrator } from "@/lib/tts/controller";
@@ -60,6 +61,7 @@ Object.assign(window, {
   __narrateTest: {
     player: usePlayerStore,
     settings: useSettingsStore,
+    pronunciations: usePronunciationStore,
     kokoro: useKokoroStore,
     offline: useOfflineStore,
     narrator,

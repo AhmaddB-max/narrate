@@ -4,16 +4,23 @@ import { create } from "zustand";
 import { logDiag, logSynth, registerDiagnosticsContext } from "@/lib/diagnostics";
 import { isWebKit } from "@/lib/platform/webkit";
 import { useSettingsStore } from "@/lib/store/settings-store";
-import { getClip, putClip, putTiming } from "./clip-cache";
+import type { Passage } from "../passages";
+import { clipKeyOf } from "../passages";
+import { clipKey, putClips } from "./clip-cache";
 import { noteGeneration, noteReload, registerEnergyProbe } from "../energy";
 import { restAfterMs, shouldRecycle, StrainMeter, type Strain } from "../power-policy";
 import type { ClipTiming } from "../timing";
+import type { EncodedClip } from "./encode-clip";
 
 /**
  * Main-thread side of the on-device narrator: starts the worker, downloads the
  * model once (the browser keeps it for offline use), and runs a priority
- * queue so the sentence you're about to hear always jumps ahead of
+ * queue so the passage you're about to hear always jumps ahead of
  * background "save for offline" work.
+ *
+ * Work is done per passage (a few sentences spoken in one go, ../passages.ts);
+ * each gives one clip per sentence. The same passage is never made twice at
+ * once: whoever asks for it while it's queued or being made shares the result.
  */
 
 export type ModelStatus = "idle" | "downloading" | "warming" | "ready" | "error";
@@ -37,14 +44,43 @@ export function expectedDownloadMB(device: "webgpu" | "wasm"): number {
 
 export const PRIORITY = { now: 0, soon: 1, background: 2 } as const;
 
+/** One sentence's audio, fresh from the voice. */
+export interface MadeClip {
+  key: string;
+  blob: Blob;
+  timing: ClipTiming;
+}
+
+export interface PassageRequest {
+  bookId: string;
+  voice: string;
+  passage: Passage;
+  /** Keep the audio on the device (regular passages), or only hand it over (starters, samples). */
+  store: boolean;
+  priority: number;
+  /** Who is asking; `release` takes the request back. */
+  owner: string;
+}
+
 interface Job {
   id: number;
   key: string;
-  text: string;
+  bookId: string;
+  passage: Passage;
   voice: string;
-  priority: number;
-  resolve: (b: Blob) => void;
+  store: boolean;
+  /** Everyone waiting for it, and how urgently. */
+  owners: Map<string, number>;
+  resolve: (clips: MadeClip[]) => void;
   reject: (e: Error) => void;
+}
+
+/** As urgent as its most urgent owner. */
+const urgency = (job: Job): number => Math.min(PRIORITY.background, ...job.owners.values());
+
+/** One key per piece of work: the same book, voice and passage. */
+export function passageKey(bookId: string, voice: string, passage: Passage): string {
+  return clipKey(bookId, voice, passage.key);
 }
 
 let worker: Worker | null = null;
@@ -55,32 +91,34 @@ let triedWasm = false;
 let nextId = 1;
 let running: Job | null = null;
 const queue: Job[] = [];
-const inflight = new Map<string, Promise<Blob>>();
+const inflight = new Map<string, Promise<MadeClip[]>>();
 const jobsByKey = new Map<string, Job>();
 
 /*
  * Keeping the machine responsive.
  *
- * On the graphics chip, every sentence has a different length, and the model
+ * On the graphics chip, every passage has a different length, and the model
  * runtime keeps buffers for each shape it has seen. Over a long listening
  * session that memory only grows, and on Macs and iPhones graphics memory is
  * the same memory everything else uses, so the whole device eventually
  * stalls. Three guards:
- *  1. Recycle: after a batch of sentences, quietly restart the voice worker
+ *  1. Recycle: after a batch of work, quietly restart the voice worker
  *     (the model loads from local storage in a few seconds). Restarting frees
  *     everything, but each reload is itself a burst of work (heat, battery),
  *     so it happens rarely and only when the chip was resting anyway: at the
  *     start of the next read-ahead burst (see power-policy.ts shouldRecycle).
  *     The page can't measure the graphics memory the runtime holds, so the
  *     limit is a count of sentences.
- *  2. Pace: read-ahead work rests between sentences so the chip is never
+ *  2. Pace: read-ahead work rests between passages so the chip is never
  *     pinned at 100% and the screen keeps drawing; rests grow when sentences
  *     take far longer than usual (a warm or busy device, power-policy.ts).
- *  3. Watchdog: if one sentence takes absurdly long the chip is in trouble;
+ *  3. Watchdog: if one passage takes absurdly long the chip is in trouble;
  *     stop it and carry on with the processor instead.
  */
 const RECYCLE_AFTER = { webgpu: 96, wasm: 400 } as const;
+/** Allowed per pass: a fixed part, plus this much per second of audio it makes. */
 const WATCHDOG_MS = { webgpu: 20_000, wasm: 90_000 } as const;
+const WATCHDOG_MS_PER_SEC = { webgpu: 2_000, wasm: 10_000 } as const;
 let currentDevice: "webgpu" | "wasm" = "wasm";
 let clipsSinceStart = 0;
 let restarting = false;
@@ -173,7 +211,8 @@ function startWorker(device: "webgpu" | "wasm", quiet = false, reason = "start")
       | { type: "progress"; loaded: number; total: number }
       | { type: "ready"; device: "webgpu" | "wasm" }
       | { type: "init-error"; message: string }
-      | { type: "audio"; id: number; mp3: ArrayBuffer; duration: number; ms: number; timing?: ClipTiming | null }
+      | { type: "alive" }
+      | { type: "audio"; id: number; clips: EncodedClip[]; ms: number; apart?: string }
       | { type: "synth-error"; id: number; message: string };
     if (m.type === "progress") {
       if (quietStart) return;
@@ -201,6 +240,9 @@ function startWorker(device: "webgpu" | "wasm", quiet = false, reason = "start")
       readyReject?.(new Error("The narrator voice couldn't load. Check your connection for the one-time download."));
       ready = null;
       failQueued(new Error("The narrator voice couldn't load."));
+    } else if (m.type === "alive") {
+      // Speaking a passage's sentences one by one: each gets its own time.
+      if (running) armWatchdog(running);
     } else if (m.type === "audio" || m.type === "synth-error") {
       if (watchdog) clearTimeout(watchdog);
       watchdog = null;
@@ -211,28 +253,33 @@ function startWorker(device: "webgpu" | "wasm", quiet = false, reason = "start")
       if (job && job.id === m.id) {
         jobsByKey.delete(job.key);
         if (m.type === "audio") {
-          clipsSinceStart++;
-          logSynth(m.ms, m.duration, job.text.length, currentDevice);
-          noteGeneration(m.ms, m.duration, job.priority === PRIORITY.background);
-          if (strain.add(m.ms, m.duration)) {
+          const secs = m.clips.reduce((t, c) => t + c.seconds, 0);
+          clipsSinceStart += m.clips.length;
+          logSynth(m.ms, secs, job.passage.tokens, currentDevice);
+          const background = urgency(job) === PRIORITY.background;
+          for (const c of m.clips) noteGeneration((m.ms * c.seconds) / Math.max(0.05, secs), c.seconds, background);
+          if (m.apart) logDiag("passage-apart", m.apart, { sentences: m.clips.length });
+          if (strain.add(m.ms, secs)) {
             logDiag("strain", strain.level ? "Generation is much slower than usual; resting longer" : "Generation is back to its usual speed", {
               level: strain.level,
-              msPerAudioSec: Math.round(m.ms / Math.max(0.05, m.duration)),
+              msPerAudioSec: Math.round(m.ms / Math.max(0.05, secs)),
               usual: Math.round(strain.baseline ?? 0),
             });
           }
-          const blob = new Blob([m.mp3], { type: "audio/mpeg" });
-          const secs = m.duration / Math.max(0.05, m.ms / 1000);
+          const speed = secs / Math.max(0.05, m.ms / 1000);
           const prev = useKokoroStore.getState().speed;
-          useKokoroStore.setState({ speed: prev ? prev * 0.8 + secs * 0.2 : secs });
-          // Timings first, so whoever plays the clip finds them.
-          const stored = m.timing ? putTiming(job.key, m.timing) : Promise.resolve();
-          void putClip(job.key, blob);
-          void stored.finally(() => job.resolve(blob));
+          useKokoroStore.setState({ speed: prev ? prev * 0.8 + speed * 0.2 : speed });
+          const made = m.clips.map((c) => ({
+            key: clipKey(job.bookId, job.voice, clipKeyOf(job.passage, c.n)),
+            blob: new Blob([c.mp3 as BlobPart], { type: "audio/mpeg" }),
+            timing: c.timing,
+          }));
+          if (job.store) void putClips(made);
+          job.resolve(made);
           // The graphics chip rests about half as long as it just worked; longer when strained.
           restMs = restAfterMs(m.ms, currentDevice, strain.level);
         } else {
-          logDiag("error", `Sentence failed: ${m.message}`, { chars: job.text.length });
+          logDiag("error", `Passage failed: ${m.message}`, { tokens: job.passage.tokens, sentences: job.passage.sentences.length });
           job.reject(new Error(m.message));
         }
       }
@@ -249,9 +296,7 @@ function startWorker(device: "webgpu" | "wasm", quiet = false, reason = "start")
     crashes = crashes.filter((t) => now - t < 5 * 60_000);
     if (wasReady && crashes.length < 3) {
       crashes.push(now);
-      const stuck = running;
-      running = null;
-      if (stuck) queue.unshift(stuck);
+      requeueRunning();
       restarting = true;
       startWorker(currentDevice, true, "crash");
       return;
@@ -268,6 +313,18 @@ function startWorker(device: "webgpu" | "wasm", quiet = false, reason = "start")
     failQueued(new Error("The narrator voice stopped working."));
   };
   w.postMessage({ type: "init", device, dtype: device === "webgpu" ? "fp32" : "q8" });
+}
+
+/** The worker is being replaced: what it was making goes back to the front of the queue (unless nobody wants it any more). */
+function requeueRunning() {
+  const job = running;
+  running = null;
+  if (!job) return;
+  if (job.owners.size) queue.unshift(job);
+  else {
+    jobsByKey.delete(job.key);
+    job.reject(new DOMException("Cancelled", "AbortError"));
+  }
 }
 
 function failQueued(err: Error) {
@@ -293,7 +350,7 @@ function schedulePump(restMs: number) {
   if (restTimer) clearTimeout(restTimer);
   restTimer = null;
   // The sentence you're waiting for never waits for a rest.
-  const urgent = queue.some((j) => j.priority === PRIORITY.now);
+  const urgent = queue.some((j) => urgency(j) === PRIORITY.now);
   if (restMs <= 0 || urgent) pump();
   else restTimer = setTimeout(() => {
     restTimer = null;
@@ -310,15 +367,16 @@ function recycle() {
 
 function pump() {
   if (running || restarting || !worker || useKokoroStore.getState().status !== "ready") return;
-  if (restTimer && !queue.some((j) => j.priority === PRIORITY.now)) return;
+  if (restTimer && !queue.some((j) => urgency(j) === PRIORITY.now)) return;
   if (restTimer) {
     clearTimeout(restTimer);
     restTimer = null;
   }
-  queue.sort((a, b) => a.priority - b.priority || a.id - b.id);
+  queue.sort((a, b) => urgency(a) - urgency(b) || a.id - b.id);
   const next = queue[0];
   if (!next) return; // nothing to do: the chip rests (no eager reload here; it may never be needed)
-  const priority = next.priority === PRIORITY.now ? "now" : next.priority === PRIORITY.soon ? "soon" : "background";
+  const level = urgency(next);
+  const priority = level === PRIORITY.now ? "now" : level === PRIORITY.soon ? "soon" : "background";
   if (shouldRecycle({ made: clipsSinceStart, limit: RECYCLE_AFTER[currentDevice], priority, idleMs: performance.now() - lastJobEndAt })) {
     recycle();
     return;
@@ -326,68 +384,86 @@ function pump() {
   const job = queue.shift()!;
   running = job;
   runningSince = performance.now();
+  armWatchdog(job);
+  worker.postMessage({ type: "synth", id: job.id, passage: job.passage, voice: job.voice });
+}
+
+function armWatchdog(job: Job) {
+  if (watchdog) clearTimeout(watchdog);
   watchdog = setTimeout(() => {
-    // The chip hung on one sentence: give up on it and continue on the processor.
-    console.warn("[narrate] a sentence took too long; restarting the voice on the processor");
-    logDiag("worker-restart", "Sentence took too long; switching to the processor", { from: currentDevice, chars: running?.text.length });
+    // The chip hung on one passage: give up on it and continue on the processor.
+    console.warn("[narrate] a passage took too long; restarting the voice on the processor");
+    logDiag("worker-restart", "Passage took too long; switching to the processor", { from: currentDevice, tokens: job.passage.tokens });
     watchdog = null;
-    const stuck = running;
-    running = null;
-    if (stuck) queue.unshift(stuck);
+    requeueRunning();
     triedWasm = true;
     restarting = true;
     startWorker("wasm", false, "watchdog");
-  }, WATCHDOG_MS[currentDevice]);
-  worker.postMessage({ type: "synth", id: job.id, text: job.text, voice: job.voice });
+  }, WATCHDOG_MS[currentDevice] + job.passage.seconds * WATCHDOG_MS_PER_SEC[currentDevice]);
 }
 
 /**
- * Get the clip for a sentence: from storage if it was made before, otherwise
- * generated now. Asking again with a higher priority promotes a queued job.
+ * Have a passage spoken: one clip per sentence, in order. Check `isStored` first.
+ * Asking for one that's already queued or being made joins it (and makes it as
+ * urgent as the most urgent request).
  */
-export async function synthesize(key: string, text: string, voice: string, priority: number): Promise<Blob> {
-  const cached = await getClip(key);
-  if (cached) return cached;
-  const existing = inflight.get(key);
-  if (existing) {
-    const job = jobsByKey.get(key);
-    if (job && priority < job.priority) job.priority = priority;
-    return existing;
+export function makePassage(req: PassageRequest): Promise<MadeClip[]> {
+  const key = passageKey(req.bookId, req.voice, req.passage);
+  const existing = jobsByKey.get(key);
+  const shared = inflight.get(key);
+  if (existing && shared) {
+    existing.owners.set(req.owner, Math.min(req.priority, existing.owners.get(req.owner) ?? req.priority));
+    existing.store ||= req.store;
+    if (req.priority === PRIORITY.now) pump();
+    return shared;
   }
-  const p = new Promise<Blob>((resolve, reject) => {
-    const job: Job = { id: nextId++, key, text, voice, priority, resolve, reject };
+  const p = new Promise<MadeClip[]>((resolve, reject) => {
+    const { bookId, passage, voice, store } = req;
+    const job: Job = { id: nextId++, key, bookId, passage, voice, store, owners: new Map([[req.owner, req.priority]]), resolve, reject };
     jobsByKey.set(key, job);
     queue.push(job);
   });
   inflight.set(key, p);
-  p.finally(() => inflight.delete(key)).catch(() => {});
-  await ensureModel();
-  pump();
+  p.finally(() => {
+    if (inflight.get(key) === p) inflight.delete(key);
+  }).catch(() => {});
+  ensureModel().then(pump, () => {}); // a model that can't load fails the queue (see "init-error")
   return p;
 }
 
-/** Move a queued sentence up the line (e.g. read-ahead that the listener has now reached). */
-export function promote(key: string, priority: number) {
+/** Make a request already placed (by this owner) more urgent, e.g. read-ahead the listener has now reached. */
+export function hurry(key: string, owner: string, priority: number) {
   const job = jobsByKey.get(key);
-  if (job && priority < job.priority) job.priority = priority;
+  if (!job || (job.owners.get(owner) ?? Infinity) <= priority) return;
+  job.owners.set(owner, priority);
+  if (priority === PRIORITY.now) pump();
 }
 
-/** Drop queued background work (e.g. the person cancelled "save for offline"). */
-export function cancelQueued(predicate: (key: string) => boolean) {
+/** Is this passage being generated right now? */
+export function isBeingMade(key: string): boolean {
+  return running?.key === key;
+}
+
+/**
+ * Take back an owner's requests: work nobody else wants is dropped (its promise rejects with
+ * an AbortError), work someone else wants keeps their urgency. What's being generated right
+ * now is finished.
+ */
+export function release(owner: string) {
   for (let i = queue.length - 1; i >= 0; i--) {
     const job = queue[i];
-    if (job.priority === PRIORITY.background && predicate(job.key)) {
-      queue.splice(i, 1);
-      jobsByKey.delete(job.key);
-      job.reject(new DOMException("Cancelled", "AbortError"));
-    }
+    if (!job.owners.delete(owner) || job.owners.size) continue;
+    queue.splice(i, 1);
+    jobsByKey.delete(job.key);
+    inflight.delete(job.key);
+    job.reject(new DOMException("Cancelled", "AbortError"));
   }
 }
 
 /** Is anything the listener is waiting for (or about to hear) queued or being generated? */
 export function hasForegroundWork(): boolean {
-  if (running && running.priority < PRIORITY.background) return true;
-  return queue.some((j) => j.priority < PRIORITY.background);
+  if (running && urgency(running) < PRIORITY.background) return true;
+  return queue.some((j) => urgency(j) < PRIORITY.background);
 }
 
 /** For the player's watchdog: is the voice worker alive and doing something? */
@@ -398,6 +474,8 @@ export function engineHealth() {
     /** ms since the worker last sent anything */
     silentForMs: lastActivityAt ? performance.now() - lastActivityAt : Infinity,
     runningForMs: running ? performance.now() - runningSince : 0,
+    /** Seconds of audio the pass being generated will give. */
+    runningSeconds: running?.passage.seconds ?? 0,
   };
 }
 
@@ -409,9 +487,7 @@ export function engineHealth() {
 export function restartWorker(reason: string) {
   if (!worker || !ready) return;
   logDiag("worker-restart", reason, { device: currentDevice, queued: queue.length });
-  const stuck = running;
-  running = null;
-  if (stuck) queue.unshift(stuck);
+  requeueRunning();
   restarting = true;
   startWorker(currentDevice, useKokoroStore.getState().status === "ready", "stuck");
 }
@@ -423,9 +499,7 @@ export function applyDevicePreference() {
   void pickDevice().then((device) => {
     if (!worker || device === currentDevice) return;
     logDiag("device-change", undefined, { from: currentDevice, to: device });
-    const stuck = running;
-    running = null;
-    if (stuck) queue.unshift(stuck);
+    requeueRunning();
     restarting = true;
     startWorker(device, false, "device change");
   });

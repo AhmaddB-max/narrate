@@ -21,6 +21,7 @@ import { PROVIDERS } from "@/lib/tts/registry";
 import type { ProviderId } from "@/lib/tts/types";
 import { cn, copyText } from "@/lib/utils";
 import { PronunciationDialog, PronunciationList } from "@/components/reader/pronunciation-dialog";
+import { CreditsDialog } from "./credits-dialog";
 import { NarratorStatus } from "./narrator-status";
 import { VoiceSelect } from "./voice-select";
 
@@ -201,6 +202,9 @@ export function SettingsDialog({ open, onOpenChange, initialTab = "voice" }: { o
             </Row>
             <Row label="Diagnostics" hint="If narration ever stops by itself, copy this and send it to us. It stays on this device otherwise.">
               <CopyDiagnosticsButton />
+            </Row>
+            <Row label="Credits" hint="Who made the narrator's voice and dictionaries.">
+              <CreditsDialog />
             </Row>
           </TabsContent>
 

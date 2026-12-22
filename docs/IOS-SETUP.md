@@ -115,6 +115,12 @@ Only needed the first time (the option appears after step 7).
   charging). Settings → Voice → "Save the whole book in the background"
   changes this. While you listen, only the next few minutes are prepared, in
   short bursts, and less in Low Power Mode or when the iPhone is warm.
+- The first time you open a book, keep Narrate on screen for a few seconds
+  (up to half a minute for a very long book) before you lock the iPhone. In
+  that time it works out how every word is said. After that the book reads on
+  with the screen locked for as long as you like. If you lock it too early,
+  the narration can stop when it gets to a part it hasn't worked out; open
+  Narrate and it carries on.
 
 ## 11. Every 7 days: press Run again
 
@@ -192,8 +198,12 @@ Good to know:
 - The book is narrated in the voice chosen on the Mac. Importing switches the
   iPhone to that voice.
 - Your place, bookmarks and pronunciations travel with the book. If you later
-  change a pronunciation or edit the text on the iPhone, only the sentences
-  that changed are made again there.
+  change a pronunciation or edit the text on the iPhone, only the few
+  sentences around the change are made again there.
+- Update Narrate on both the Mac and the iPhone before you send a book. A
+  `.narratebook` file made before the narration improved (sentences spoken in
+  groups) can't be imported any more, and Narrate says so: open the book on the
+  Mac, prepare it again, and send the new file.
 - You can do this from the **•••** menu in the library too: **Send to iPhone**
   and **Save to a folder…** are there on the Mac.
 
@@ -202,6 +212,11 @@ Good to know:
 Download the ZIP again (step 1), replace the old folder with the new one,
 open **App.xcodeproj** from the new folder, and click **Run**. Your books and
 saved narration stay on the iPhone.
+
+The version with the improved narration speaks a few sentences in one go
+instead of one at a time. Audio saved by older versions doesn't fit it, so when
+you open a book, Narrate removes that book's old audio and makes it again. If
+you prepared whole books on the Mac, prepare and send them again.
 
 ## If something goes wrong
 
@@ -229,15 +244,35 @@ saved narration stay on the iPhone.
   by Swift Package Manager through `ios/App/CapApp-SPM/Package.swift`, which
   `cap sync` writes).
 - `npm run test:ios-web` checks the web side of the app against a stand-in for
-  the native plugin in a desktop browser; the Swift side can only be tested on
-  the Mac and iPhone.
+  the native plugin in a desktop browser. `node scripts/test-native-logic.mjs`
+  checks the Swift files that need no Apple framework (`Passages.swift`,
+  `BookPlan.swift`, `TextTools.swift`) against the website's TypeScript; it
+  uses the `swiftc` that comes with Xcode. The rest of the Swift side can only
+  be tested on the Mac and iPhone.
+- How a book gets spoken: the page turns the text into sounds and plans the
+  passages (`lib/tts/speech-plan.ts`), and `lib/tts/native/driver.ts` sends
+  that to the native side in sections of about 80 sentences (`loadBook` or
+  `setPlan`, then `sendSections`; the native side asks with a `needSections`
+  event). The native side stores the plan next to the clips (`plan.json`),
+  speaks each passage with FluidAudio, cuts it into sentences and plays them.
+  `Passages.swift` is a copy of part of `lib/tts/passages.ts`: change both,
+  and run the logic test.
+- Files per book and voice: `<passage>.<n>.m4a` with `<passage>.<n>.json`
+  (word times, and how much silence is at each end), and `plan.json`. Files
+  named `<hex>-<hex>` are from before passages and are removed when the book
+  is opened.
+- "Copy diagnostics" has an `aac-check` line for the first three clips of each
+  launch. `shift` should be 0 (within 8): it means the word highlight and the
+  pauses match the stored audio. `one-by-one` lines mean a passage couldn't be
+  cut into sentences and was spoken one sentence at a time.
 - "Prepare on the Mac, send to the iPhone": the native side is
   `BookPackage.swift` (the `.narratebook` file: a ZIP with stored entries,
-  `manifest.json`, `book.json`, `extras.json`, `clips/<hash>.m4a|.json|.skip`
-  keyed exactly as `ClipStore` stores them) and the `prepareBook`,
+  `manifest.json`, `book.json`, `extras.json`, `plan.json`,
+  `clips/<passage>.<n>.m4a|.json`, named exactly as `ClipStore` stores them) and the `prepareBook`,
   `exportBook`, `shareExport`, `importBook`, `takeImportedBooks` and
   `finishImport` plugin methods; the web side is
   `lib/tts/native/book-package.ts`. The file type (`com.arsamkhalilzad.narrate.book`,
   extension `narratebook`) is declared in `ios/App/App/Info.plist`. Bump
   `BookPackage.formatVersion` if the layout changes in a way older apps can't
-  read: they then refuse the file with a plain message.
+  read: they then refuse the file with a plain message. Format 2 is the first
+  with passages; format 1 files are refused.

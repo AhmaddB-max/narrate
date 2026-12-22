@@ -3,8 +3,12 @@ import Foundation
 
 /// Stored narration: one small audio file per sentence, per book and voice, in
 /// Application Support (never purged by iOS, not backed up to iCloud):
-///   Application Support/Narrate/Clips/<book>/<voice>/<sentence hash>.m4a
-/// Clips are generated once at 1× speed and replayed at any speed afterwards.
+///   Application Support/Narrate/Clips/<book>/<voice>/<passage>.<n>.m4a   the sound
+///                                                  .../<passage>.<n>.json  when each word is said, and
+///                                                                          how quiet its ends are
+///                                                  .../plan.json           how the book is spoken (BookPlan)
+/// A clip's name covers everything that decides how it sounds, so a stored clip is never
+/// out of date. Clips are generated once and replayed at any speed afterwards.
 /// AAC at 48 kbps keeps an hour of narration around 20 MB.
 final class ClipStore {
     static let sampleRate: Double = 24_000
@@ -35,75 +39,144 @@ final class ClipStore {
             .appendingPathComponent(TextTools.safeName(voice), isDirectory: true)
     }
 
-    private func aacURL(book: String, voice: String, hash: String) -> URL {
-        folder(book: book, voice: voice).appendingPathComponent(hash + ".m4a")
+    private func aacURL(book: String, voice: String, key: String) -> URL {
+        folder(book: book, voice: voice).appendingPathComponent(key + ".m4a")
     }
 
-    private func pcmURL(book: String, voice: String, hash: String) -> URL {
-        folder(book: book, voice: voice).appendingPathComponent(hash + ".caf")
+    private func pcmURL(book: String, voice: String, key: String) -> URL {
+        folder(book: book, voice: voice).appendingPathComponent(key + ".caf")
     }
 
     /// The stored file for a sentence, if there is one.
-    func existing(book: String, voice: String, hash: String) -> URL? {
-        let a = aacURL(book: book, voice: voice, hash: hash)
+    func existing(book: String, voice: String, key: String) -> URL? {
+        let a = aacURL(book: book, voice: voice, key: key)
         if FileManager.default.fileExists(atPath: a.path) { return a }
-        let p = pcmURL(book: book, voice: voice, hash: hash)
+        let p = pcmURL(book: book, voice: voice, key: key)
         if FileManager.default.fileExists(atPath: p.path) { return p }
         return nil
     }
 
-    private func timingURL(book: String, voice: String, hash: String) -> URL {
-        folder(book: book, voice: voice).appendingPathComponent(hash + ".json")
+    private func timingURL(book: String, voice: String, key: String) -> URL {
+        folder(book: book, voice: voice).appendingPathComponent(key + ".json")
     }
 
-    /// Store a sentence's word timing data (JSON) next to its audio. Best effort: a sentence
-    /// without it is highlighted with estimated timings.
-    func writeTiming(_ data: Data, book: String, voice: String, hash: String) {
-        let url = timingURL(book: book, voice: voice, hash: hash)
-        try? data.write(to: url, options: .atomic)
+    /// The timing stored with a clip, if any.
+    func timing(book: String, voice: String, key: String) -> ClipTiming? {
+        guard let data = try? Data(contentsOf: timingURL(book: book, voice: voice, key: key)) else { return nil }
+        return try? JSONDecoder().decode(ClipTiming.self, from: data)
     }
 
-    /// The word timing data stored with a sentence, if any.
-    func timing(book: String, voice: String, hash: String) -> Data? {
-        try? Data(contentsOf: timingURL(book: book, voice: voice, hash: hash))
+    /// Names of the files stored for this book and voice (one directory listing).
+    func files(book: String, voice: String) -> [String] {
+        (try? FileManager.default.contentsOfDirectory(atPath: folder(book: book, voice: voice).path)) ?? []
     }
 
-    /// Hashes of every sentence stored for this book and voice (one directory listing).
-    func knownHashes(book: String, voice: String) -> Set<String> {
-        let dir = folder(book: book, voice: voice)
-        guard let names = try? FileManager.default.contentsOfDirectory(atPath: dir.path) else { return [] }
-        var set = Set<String>()
-        for name in names where name.hasSuffix(".m4a") || name.hasSuffix(".caf") {
-            set.insert(String(name.dropLast(4)))
+    /// Clips that can be played.
+    func playable(book: String, voice: String) -> Set<String> {
+        ClipFiles.playable(files(book: book, voice: voice))
+    }
+
+    // MARK: The book's plan
+
+    func planURL(book: String, voice: String) -> URL {
+        folder(book: book, voice: voice).appendingPathComponent(ClipFiles.plan)
+    }
+
+    func readPlan(book: String, voice: String) -> BookPlan? {
+        guard let data = try? Data(contentsOf: planURL(book: book, voice: voice)) else { return nil }
+        return BookPlan.decode(data)
+    }
+
+    func writePlan(_ data: Data, book: String, voice: String) {
+        do {
+            try FileManager.default.createDirectory(at: folder(book: book, voice: voice), withIntermediateDirectories: true)
+            try data.write(to: planURL(book: book, voice: voice), options: .atomic)
+        } catch {
+            NativeLog.shared.log("error", "The book's plan couldn't be stored: \(error.localizedDescription)")
         }
-        return set
     }
 
-    /// A sentence the voice found nothing to say in (a lone dash, a stray symbol): an empty
-    /// `<hash>.skip` marker, so it counts as done (and is sent with the book) instead of being
-    /// tried again every time the book is opened.
-    func markSkipped(book: String, voice: String, hash: String) {
-        let dir = folder(book: book, voice: voice)
-        try? FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
-        try? Data().write(to: dir.appendingPathComponent(hash + ".skip"), options: .atomic)
+    // MARK: Clearing out
+
+    /// Remove a book's audio from before passages, in every voice: nothing can play it any
+    /// more. Returns how many sentences that was.
+    func removeAudioFromBeforePassages(book: String) -> Int {
+        let base = root.appendingPathComponent(TextTools.safeName(book), isDirectory: true)
+        let voices = (try? FileManager.default.contentsOfDirectory(atPath: base.path)) ?? []
+        var clips = 0
+        for voice in voices {
+            let dir = base.appendingPathComponent(voice, isDirectory: true)
+            let names = (try? FileManager.default.contentsOfDirectory(atPath: dir.path)) ?? []
+            for name in ClipFiles.fromBeforePassages(names) {
+                remove(dir.appendingPathComponent(name))
+                if name.hasSuffix(".m4a") || name.hasSuffix(".caf") { clips += 1 }
+            }
+        }
+        return clips
     }
 
-    /// Hashes of the sentences marked as having nothing to say (see `markSkipped`).
-    func skippedHashes(book: String, voice: String) -> Set<String> {
+    /// Remove clips that aren't in the book's complete plan (its text or a pronunciation changed
+    /// since). Returns how many files that was.
+    func removeUnused(book: String, voice: String, wanted: Set<String>) -> Int {
         let dir = folder(book: book, voice: voice)
-        guard let names = try? FileManager.default.contentsOfDirectory(atPath: dir.path) else { return [] }
-        return Set(names.filter { $0.hasSuffix(".skip") }.map { String($0.dropLast(5)) })
+        let names = ClipFiles.unused(files(book: book, voice: voice), wanted: wanted)
+        for name in names { remove(dir.appendingPathComponent(name)) }
+        return names.count
+    }
+
+    // MARK: Writing and reading a sentence
+
+    /// Store a sentence: its timing, then its sound (once the sound is there, the clip is complete).
+    func write(_ clip: SentenceClip, book: String, voice: String, key: String) throws {
+        let dir = folder(book: book, voice: voice)
+        try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        let timing = try JSONEncoder().encode(clip.timing)
+        try timing.write(to: timingURL(book: book, voice: voice, key: key), options: .atomic)
+        _ = try write(samples: clip.samples, book: book, voice: voice, key: key)
+    }
+
+    /// AAC works in blocks and starts with a short run-in; Apple's reader is meant to take the
+    /// run-in off again. Pauses and the word highlight rely on that, so a few clips are read back
+    /// and compared (see the engine): `extra` samples at the end are cut off by `read`, `shift`
+    /// (samples of delay, found to within 8) should be 0.
+    func checkCodec(_ clip: SentenceClip, book: String, voice: String, key: String) {
+        guard let url = existing(book: book, voice: voice, key: key), let back = try? readSamples(url) else { return }
+        NativeLog.shared.log(
+            "aac-check", nil,
+            [
+                "samples": clip.samples.count, "extra": back.count - clip.samples.count,
+                "shift": Passages.shift(from: clip.samples, to: back, within: 3000), "type": url.pathExtension,
+            ])
+    }
+
+    /// Read a stored sentence back.
+    func read(book: String, voice: String, key: String) throws -> SentenceClip {
+        guard let url = existing(book: book, voice: voice, key: key), let t = timing(book: book, voice: voice, key: key) else {
+            throw NSError(domain: "Narrate", code: 5, userInfo: [NSLocalizedDescriptionKey: "A stored sentence is missing."])
+        }
+        var samples = try readSamples(url)
+        // The end may have been padded to a whole block when written: cut it back to the clip's length.
+        if samples.count > t.length { samples.removeLast(samples.count - t.length) }
+        guard !samples.isEmpty else {
+            throw NSError(domain: "Narrate", code: 6, userInfo: [NSLocalizedDescriptionKey: "A stored sentence is empty."])
+        }
+        return SentenceClip(
+            index: 0, part: 0, parts: 1, samples: samples, lead: min(t.lead, samples.count), tail: min(t.tail, samples.count), sampleRate: t.sr,
+            timingParts: t.parts)
+    }
+
+    func remove(book: String, voice: String, key: String) {
+        remove(aacURL(book: book, voice: voice, key: key))
+        remove(pcmURL(book: book, voice: voice, key: key))
+        remove(timingURL(book: book, voice: voice, key: key))
     }
 
     /// Store a generated sentence. AAC normally; uncompressed 16-bit if the AAC encoder
     /// refuses (larger, but always works). Writes to a temporary file first, then moves
     /// it into place, so a half-written clip is never mistaken for a finished one.
-    @discardableResult
-    func write(samples: [Float], book: String, voice: String, hash: String) throws -> URL {
-        let dir = folder(book: book, voice: voice)
-        try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+    private func write(samples: [Float], book: String, voice: String, key: String) throws -> URL {
         let buffer = try makeBuffer(samples)
-        let aac = aacURL(book: book, voice: voice, hash: hash)
+        let aac = aacURL(book: book, voice: voice, key: key)
         do {
             try writeFile(buffer, to: aac, settings: [
                 AVFormatIDKey: Int(kAudioFormatMPEG4AAC),
@@ -114,7 +187,7 @@ final class ClipStore {
             return aac
         } catch {
             NativeLog.shared.log("clip-aac-failed", error.localizedDescription)
-            let pcm = pcmURL(book: book, voice: voice, hash: hash)
+            let pcm = pcmURL(book: book, voice: voice, key: key)
             try writeFile(buffer, to: pcm, settings: [
                 AVFormatIDKey: Int(kAudioFormatLinearPCM),
                 AVSampleRateKey: ClipStore.sampleRate,

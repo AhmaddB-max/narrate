@@ -34,13 +34,13 @@ export function OfflineButton({ bookId, index }: { bookId: string; index: Narrat
   const paused = useOfflineStore((s) => Boolean(s.paused[bookId]));
   const speed = useKokoroStore((s) => s.speed);
   const modelReady = useKokoroStore((s) => s.status === "ready");
-  // What the narrator reads (pronunciation fixes applied): the stored audio is keyed by it.
-  const pronunciations = usePronunciationStore((s) => s.entries);
-  const texts = useMemo(() => {
-    void pronunciations; // recompute when your pronunciations change
-    return index.segments.map((_, i) => narrator.spokenFor(index, i, "web").spoken);
-  }, [index, pronunciations]);
   const native = isNativeApp();
+  // The book as this voice speaks it (your pronunciations included): the stored audio is keyed by it.
+  const pronunciations = usePronunciationStore((s) => s.entries);
+  const speech = useMemo(() => {
+    void pronunciations; // another one when your pronunciations change
+    return native ? null : narrator.speechFor(index, voice);
+  }, [index, pronunciations, voice, native]);
   const onMac = useOnMac();
   const batteryKnown = usePowerStore((s) => s.supported);
 
@@ -51,25 +51,33 @@ export function OfflineButton({ bookId, index }: { bookId: string; index: Narrat
   useEffect(() => {
     if (provider !== "kokoro") return;
     if (native) nativeNarration.refreshOffline(bookId);
-    else void measureOffline(bookId, texts, voice);
-  }, [provider, bookId, texts, voice, native, modelReady]);
+  }, [provider, bookId, native, modelReady, voice]);
+
+  useEffect(() => {
+    if (provider !== "kokoro" || !speech) return;
+    const stop = new AbortController();
+    measureOffline(bookId, speech, usePlayerStore.getState().index, stop.signal).catch(() => {}); // playing reports what's wrong
+    return () => stop.abort();
+  }, [provider, bookId, speech]);
 
   // Save the book by itself while it's open and the narrator is loaded (natively, the app does this itself).
   useEffect(() => {
-    if (native || provider !== "kokoro" || !modelReady || paused) return;
-    startAutoSave(bookId, texts, voice, usePlayerStore.getState().index);
+    if (!speech || provider !== "kokoro" || !modelReady || paused) return;
+    startAutoSave(bookId, speech, usePlayerStore.getState().index);
     return () => stopAutoSave(bookId);
-  }, [provider, modelReady, paused, bookId, texts, voice, native]);
+  }, [provider, modelReady, paused, bookId, speech]);
 
   const pauseSaving = () => (native ? nativeNarration.stopSaving(bookId) : stopSavingOffline(bookId));
   /** `now`: save regardless of the charger ("Save whole book", "Save now anyway"). */
-  const resumeSaving = (now: boolean) =>
-    native ? nativeNarration.saveOffline(bookId, now) : void resumeSavingOffline(bookId, texts, voice, usePlayerStore.getState().index, now);
+  const resumeSaving = (now: boolean) => {
+    if (speech) void resumeSavingOffline(bookId, speech, usePlayerStore.getState().index, now);
+    else nativeNarration.saveOffline(bookId, now);
+  };
 
   if (provider !== "kokoro") return null;
 
   const done = job?.voice === voice ? job.done : 0;
-  const total = job?.voice === voice ? job.total : texts.length;
+  const total = job?.voice === voice ? job.total : index.segments.length;
   const pct = total ? Math.round((done / total) * 100) : 0;
   const complete = total > 0 && done >= total;
   const running = job?.running && job.voice === voice;
