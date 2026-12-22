@@ -33,7 +33,7 @@ export const PROVIDERS: ProviderInfo[] = [
     description: "A free open-source voice model (Kokoro) that runs on this device. One-time download, then works offline.",
     where: ["server", "static"],
   },
-  { id: "web-speech", label: "Device voices", description: "Free and private. Quality depends on your browser and system.", where: ["claude", "server", "static"] },
+  { id: "web-speech", label: "Device voices", description: "The voices built into your device. Free and private, but less natural.", where: ["claude", "server", "static"] },
   {
     id: "claude",
     label: "Claude voices",

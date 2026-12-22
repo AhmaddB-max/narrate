@@ -436,8 +436,8 @@ public class NarrateAudioPlugin: CAPPlugin, CAPBridgedPlugin {
         }
         let mode = call.getString("mode") ?? "share"
         let anchor = call.getObject("anchor")
-        DispatchQueue.main.async {
-            guard let host = self.bridge?.viewController else {
+        DispatchQueue.main.async { [weak self] in
+            guard let self, let host = self.bridge?.viewController else {
                 call.reject("Narrate can't show the share sheet right now.")
                 return
             }
@@ -480,8 +480,8 @@ public class NarrateAudioPlugin: CAPPlugin, CAPBridgedPlugin {
     /// "Import book": pick a .narratebook with the system's file picker and unpack it.
     /// Resolves with the book's summary (the page then calls takeImportedBooks) or `cancelled`.
     @objc func importBook(_ call: CAPPluginCall) {
-        DispatchQueue.main.async {
-            guard let host = self.bridge?.viewController else {
+        DispatchQueue.main.async { [weak self] in
+            guard let self, let host = self.bridge?.viewController else {
                 call.reject("Narrate can't show the file picker right now.")
                 return
             }
@@ -549,7 +549,7 @@ public class NarrateAudioPlugin: CAPPlugin, CAPBridgedPlugin {
             let result: Result<[String: Any], Error>
             do {
                 let imported = try BookPackage.importPackage(at: url, store: store) { done, total in
-                    DispatchQueue.main.async { self?.notifyListeners("import", data: ["name": name, "done": done, "total": total]) }
+                    DispatchQueue.main.async { [weak self] in self?.notifyListeners("import", data: ["name": name, "done": done, "total": total]) }
                 }
                 try PendingImports.save(imported)
                 result = .success([

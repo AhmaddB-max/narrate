@@ -23,8 +23,8 @@ import UIKit
 /// is locked; this class keeps going regardless, as far as the book's plan has arrived.
 ///
 /// Use from the main thread only. Long work (the voice model, writing files) runs
-/// elsewhere and comes back here.
-final class NarrationEngine {
+/// elsewhere and comes back here. (`@unchecked`: that rule, not the compiler, keeps it safe.)
+final class NarrationEngine: @unchecked Sendable {
     static let shared = NarrationEngine()
 
     enum PlayState: String {
@@ -249,7 +249,7 @@ final class NarrationEngine {
 
     private func makeModelObserver() -> @Sendable (VoiceModel.Info) -> Void {
         { [weak self] info in
-            DispatchQueue.main.async { self?.modelChanged(info) }
+            DispatchQueue.main.async { [weak self] in self?.modelChanged(info) }
         }
     }
 
@@ -261,9 +261,14 @@ final class NarrationEngine {
         }
     }
 
+    /// Activating takes a moment and holds up the screen, so only when it isn't active already.
+    private var sessionActive = false
+
     private func activateSession() {
+        guard !sessionActive else { return }
         do {
             try AVAudioSession.sharedInstance().setActive(true)
+            sessionActive = true
         } catch {
             NativeLog.shared.log("error", "Audio session activation: \(error.localizedDescription)")
         }
@@ -540,7 +545,7 @@ final class NarrationEngine {
             let n = store.removeAudioFromBeforePassages(book: id)
             guard n > 0 else { return }
             NativeLog.shared.log("clips-old", nil, ["removed": n])
-            DispatchQueue.main.async { self?.emit?("improved", ["bookId": id, "sentences": n]) }
+            DispatchQueue.main.async { [weak self] in self?.emit?("improved", ["bookId": id, "sentences": n]) }
         }
     }
 
@@ -662,6 +667,8 @@ final class NarrationEngine {
         } catch {
             NativeLog.shared.log("error", "Couldn't start audio: \(error.localizedDescription); rebuilding")
         }
+        sessionActive = false
+        activateSession()
         // Rebuilding drops the queue; requeue from the current sentence.
         player.rebuild()
         player.setRate(rate)
@@ -1176,11 +1183,11 @@ final class NarrationEngine {
             do {
                 try await model.prepare()
             } catch {
-                DispatchQueue.main.async { self?.modelLoadRequested = false }
+                DispatchQueue.main.async { [weak self] in self?.modelLoadRequested = false }
             }
             // Report the outcome even if the model was already loaded (no change to observe).
             let info = await model.info()
-            DispatchQueue.main.async {
+            DispatchQueue.main.async { [weak self] in
                 self?.modelChanged(info)
                 bg.end()
             }
@@ -1449,6 +1456,7 @@ final class NarrationEngine {
         switch type {
         case .began:
             NativeLog.shared.log("interruption", "began", ["playing": wantsPlay])
+            sessionActive = false
             if wantsPlay { pause(byInterruption: true) }
         case .ended:
             let opts = (n.userInfo?[AVAudioSessionInterruptionOptionKey] as? UInt).map(AVAudioSession.InterruptionOptions.init(rawValue:)) ?? []
@@ -1464,6 +1472,7 @@ final class NarrationEngine {
 
     /// The system stopped our audio (call, Siri, another app); start cleanly from where we were.
     private func restartAfterSystemStop() {
+        sessionActive = false
         let back = Int(ClipStore.sampleRate * 0.4)
         resetQueue(at: index, offset: max(0, Int(framesIntoSentence) - back))
         play()
@@ -1488,6 +1497,7 @@ final class NarrationEngine {
     private func mediaServicesReset() {
         NativeLog.shared.log("engine-reset", "media services were reset")
         configureSession()
+        sessionActive = false
         player.rebuild()
         player.setRate(rate)
         player.setVolume(volume)
@@ -1496,6 +1506,8 @@ final class NarrationEngine {
 
     private func becameActive() {
         appActive = true
+        // Another app may have taken over the sound while nothing was playing here.
+        if state != .playing { sessionActive = false }
         if backgroundBlocked || backgroundOnProcessor {
             backgroundBlocked = false
             backgroundOnProcessor = false
@@ -1696,7 +1708,8 @@ final class NarrationEngine {
 }
 
 /// A UIKit background-task assertion that can be ended once from anywhere.
-private final class BackgroundTask {
+/// (`@unchecked`: the lock guards its only variable.)
+private final class BackgroundTask: @unchecked Sendable {
     private var id: UIBackgroundTaskIdentifier = .invalid
     private let lock = NSLock()
 

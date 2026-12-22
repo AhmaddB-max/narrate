@@ -82,6 +82,10 @@ export function ReaderView({ id }: { id: string }) {
   const [fixWord, setFixWord] = useState<string | null>(null);
   const { setTheme } = useTheme();
   const wordHighlight = useSettingsStore((s) => s.wordHighlight);
+  /** On a small screen the contents lie over the page, so opening something else puts them away. */
+  const closeOverlaidContents = () => {
+    if (!window.matchMedia("(min-width: 1280px)").matches) setContentsOpen(false);
+  };
 
   const proseRef = useRef<HTMLDivElement>(null);
   /** Holds the marks behind the spoken word (React leaves its contents alone). */
@@ -422,8 +426,12 @@ export function ReaderView({ id }: { id: string }) {
         <p className="font-serif text-2xl">{status === "missing" ? "This book isn't in your library" : "This book couldn't be opened"}</p>
         <p className="max-w-sm text-muted-foreground">
           {status === "missing"
-            ? "It may have been removed, or it was added in a different browser. Books are stored in the browser where you added them."
-            : "Your browser's storage returned an error. Reload the page to try again."}
+            ? isNativeApp()
+              ? "It may have been removed. Books stay on the device where you added them."
+              : "It may have been removed, or it was added in a different browser. Books are stored in the browser where you added them."
+            : isNativeApp()
+              ? "The iPhone's storage returned an error. Close Narrate and open it again."
+              : "Your browser's storage returned an error. Reload the page to try again."}
         </p>
         <Button asChild variant="outline">
           <a href="#">Go to your library</a>
@@ -445,7 +453,7 @@ export function ReaderView({ id }: { id: string }) {
 
   return (
     <div className="min-h-dvh" style={{ paddingBottom: PLAYER_H }}>
-      <header className="sticky top-0 z-30 flex h-14 items-center gap-2 border-b bg-background/85 px-3 backdrop-blur-xl sm:px-4">
+      <header className="sticky top-0 z-30 flex h-14 items-center gap-2 border-b bg-background px-3 sm:px-4">
         <Tooltip label="Library">
           <Button variant="quiet" size="icon" asChild>
             <a href="#" aria-label="Back to library">
@@ -475,7 +483,7 @@ export function ReaderView({ id }: { id: string }) {
           </Button>
         </Tooltip>
         <Tooltip label="Reading and voice settings">
-          <Button variant="quiet" size="icon" onClick={() => setSettingsOpen(true)} aria-label="Settings">
+          <Button variant="quiet" size="icon" onClick={() => { closeOverlaidContents(); setSettingsOpen(true); }} aria-label="Settings">
             <Settings2Icon />
           </Button>
         </Tooltip>
@@ -675,7 +683,10 @@ export function ReaderView({ id }: { id: string }) {
         onOpenSettings={() => setSettingsOpen(true)}
         explanationAvailable={!!explainTarget && !explainOpen}
         onShowExplanation={() => setExplainOpen(true)}
-        onOpenNowPlaying={() => setNowPlayingOpen(true)}
+        onOpenNowPlaying={() => {
+          closeOverlaidContents();
+          setNowPlayingOpen(true);
+        }}
       />
 
       <NowPlaying

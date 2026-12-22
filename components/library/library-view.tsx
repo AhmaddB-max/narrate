@@ -1,5 +1,6 @@
 "use client";
 
+import { isNativeApp } from "@/lib/platform/native";
 import { useCallback, useEffect, useRef, useState } from "react";
 import { FileUpIcon, PackageOpenIcon, PlayIcon, PlusIcon, Settings2Icon } from "lucide-react";
 import { toast } from "sonner";
@@ -140,7 +141,7 @@ export function LibraryView() {
                   <FileUpIcon />
                   Choose a PDF
                 </Button>
-                <span className="text-sm text-muted-foreground">or drop one anywhere on this page</span>
+                <span className="text-sm text-muted-foreground pointer-coarse:hidden">or drop one anywhere on this page</span>
                 {importButton && (
                   <Button size="lg" variant="outline" onClick={() => void importBookFile()}>
                     <PackageOpenIcon />
@@ -198,8 +199,8 @@ export function LibraryView() {
                 ))}
               </ul>
               <p className="mt-16 text-center text-[13px] text-muted-foreground">
-                {syncing ? "Your library syncs to your Claude account, so it's on every device you sign in on." : "Books are stored in this browser only."}{" "}
-                Drop another PDF anywhere to add it.
+                {syncing ? "Your library syncs to your Claude account, so it's on every device you sign in on." : isNativeApp() ? "Your books stay on this device." : "Books are stored in this browser only."}
+                <span className="pointer-coarse:hidden"> Drop another PDF anywhere to add it.</span>
               </p>
             </section>
           </>

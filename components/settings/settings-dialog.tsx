@@ -121,7 +121,7 @@ export function SettingsDialog({ open, onOpenChange, initialTab = "voice" }: { o
                       <span className="min-w-0">
                         <span className="block text-sm font-medium">{p.label}</span>
                         <span className="block text-xs text-muted-foreground">
-                          {ok ? p.description : p.envKey ? `Add ${p.envKey} to .env.local and restart to enable.` : "Not available in this browser."}
+                          {ok ? p.description : p.envKey ? `Add ${p.envKey} to .env.local and restart to enable.` : native ? "Not available in this app." : "Not available in this browser."}
                         </span>
                       </span>
                     </button>
@@ -281,6 +281,10 @@ export function SettingsDialog({ open, onOpenChange, initialTab = "voice" }: { o
                     ? "Claude, built into this page"
                     : `${config.llm.provider === "anthropic" ? "Anthropic" : "OpenAI-compatible"}, ${config.llm.model}`}
                 </span>
+              ) : config.env === "static" ? (
+                <span className="text-sm leading-relaxed text-muted-foreground">
+                  Summaries are made on this device, with no connection. For the other styles, Explain opens Claude with your passage ready to send.
+                </span>
               ) : (
                 <span className="flex items-start gap-2 text-sm text-muted-foreground">
                   <CircleDashedIcon className="mt-0.5 size-4 shrink-0" />
@@ -292,7 +296,7 @@ export function SettingsDialog({ open, onOpenChange, initialTab = "voice" }: { o
                 </span>
               )}
             </Row>
-            <Row label="Default style" hint="Used by the E shortcut and the Explain button.">
+            <Row label="Default style" hint="What you get first when you select text and choose Explain.">
               <Select value={s.defaultStyle} onValueChange={(v) => s.set({ defaultStyle: v as typeof s.defaultStyle })}>
                 <SelectTrigger aria-label="Default explanation style">
                   <SelectValue />

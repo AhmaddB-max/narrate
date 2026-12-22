@@ -55,7 +55,7 @@ export function EditView({ id }: { id: string }) {
 
   return (
     <div className="min-h-dvh">
-      <header className="sticky top-0 z-30 flex h-14 items-center gap-2 border-b bg-background/85 px-3 backdrop-blur-xl sm:px-4">
+      <header className="sticky top-0 z-30 flex h-14 items-center gap-2 border-b bg-background px-3 sm:px-4">
         <Tooltip label="Library">
           <Button variant="quiet" size="icon" asChild>
             <a href="#" aria-label="Back to library">
@@ -156,7 +156,7 @@ export function EditView({ id }: { id: string }) {
             <div className="mb-8 rounded-xl border bg-card p-5">
               <p className="font-serif text-lg">Your book is ready.</p>
               <p className="mt-1.5 text-sm leading-relaxed text-muted-foreground">
-                Check that chapters begin where they should and switch on anything that was skipped. Click any paragraph to fix it. Changes
+                Check that chapters begin where they should and switch on anything that was skipped. Select any paragraph to fix it. Changes
                 save as you go.
               </p>
             </div>

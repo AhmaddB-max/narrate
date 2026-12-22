@@ -1,5 +1,6 @@
 "use client";
 
+import { isNativeApp } from "@/lib/platform/native";
 import { useState } from "react";
 import { CircleCheckIcon, EllipsisIcon, FilePenLineIcon, FolderDownIcon, PlayIcon, SendIcon, Trash2Icon, ZapIcon } from "lucide-react";
 import {
@@ -112,7 +113,7 @@ export function BookCard({ book, progress, onDelete, onMac = false }: { book: Bo
         <AlertDialogContent>
           <AlertDialogTitle>Remove “{book.title}”?</AlertDialogTitle>
           <AlertDialogDescription>
-            The cleaned text, your place and your bookmarks are deleted from this browser. Your original PDF isn&apos;t affected.
+            The cleaned text, your place and your bookmarks are deleted from this {isNativeApp() ? "device" : "browser"}. Your original PDF isn&apos;t affected.
           </AlertDialogDescription>
           <AlertDialogFooter>
             <AlertDialogCancel>Keep it</AlertDialogCancel>

@@ -10,7 +10,8 @@ import Foundation
 /// A clip's name covers everything that decides how it sounds, so a stored clip is never
 /// out of date. Clips are generated once and replayed at any speed afterwards.
 /// AAC at 48 kbps keeps an hour of narration around 20 MB.
-final class ClipStore {
+/// (`@unchecked`: it has no variables of its own; every call works on files.)
+final class ClipStore: @unchecked Sendable {
     static let sampleRate: Double = 24_000
 
     /// The format everything is played in: 24 kHz mono float.

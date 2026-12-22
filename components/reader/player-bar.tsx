@@ -87,7 +87,7 @@ export function PlayerBar({
 
   return (
     <div
-      className="fixed inset-x-0 bottom-0 z-30 border-t bg-card/92 pb-[env(safe-area-inset-bottom)] backdrop-blur-xl supports-[backdrop-filter]:bg-card/80"
+      className="fixed inset-x-0 bottom-0 z-30 border-t bg-card pb-[env(safe-area-inset-bottom)]"
       role="region"
       aria-label="Narration controls"
     >

@@ -39,8 +39,8 @@ export function ProcessingDialog({
               </div>
               <DialogTitle>This PDF is a scan</DialogTitle>
               <DialogDescription>
-                {state.file.name} contains images of pages rather than text. Narrate can recognise the text with OCR, right in your
-                browser. It takes a few seconds per page ({state.pageCount} pages) and downloads about 15&nbsp;MB the first time.
+                {state.file.name} contains images of pages rather than text. Narrate can recognise the text with OCR, right on this
+                device. It takes a few seconds per page ({state.pageCount} pages) and downloads about 15&nbsp;MB the first time.
               </DialogDescription>
             </DialogHeader>
             <DialogFooter>
